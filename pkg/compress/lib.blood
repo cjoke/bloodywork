@@ -1,0 +1,463 @@
+/// Pure test and build output compressor: strips terminal control sequences,
+/// normalizes carriage-return progress overwrites, classifies and deduplicates
+/// diagnostics, and produces a compact structured verdict for agents and humans.
+namespace bloodywork.compress
+
+/// Controls how aggressively `compress` caps groups, findings, and tail lines.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Options {
+    pub max_groups: u64 = 20
+    pub max_items_per_group: u64 = 8
+    pub tail_lines: u64 = 10
+    pub include_warnings: bool = true
+}
+
+/// Severity of a classified diagnostic line.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// One deduplicated diagnostic message inside a file group.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub severity: Severity
+    @std.Json(omit_empty: true)
+    pub line: Option<u64> = .None
+    pub message: str
+    pub count: u64
+}
+
+/// Diagnostics grouped by source file (or `"(general)"` when no path is found).
+@derive(Eq, Show, std.Json)
+pub struct Group {
+    pub file: str
+    pub error_count: u64
+    pub warning_count: u64
+    pub findings: Vec<Finding>
+}
+
+/// Compact structured summary of a build or test log.
+@derive(Eq, Show, std.Json)
+pub struct Verdict {
+    pub ok: bool
+    pub raw_lines: u64
+    pub kept_lines: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub suppressed_duplicates: u64
+    pub groups: Vec<Group>
+    pub tail: Vec<str>
+}
+
+/// Strip all ANSI/VT100/C1 escape sequences from `raw`.
+pub fn strip_ansi(raw: str) -> str {
+    let src = std.bytes.of_str(raw)
+    let pending: ansi.Pending = .None
+    let dst = std.bytes.Bytes.with_capacity(src.len())
+    ansi.strip_into(src, mut pending, .All, mut dst)
+    dst.into_str_lossy()
+}
+
+/// Resolve carriage-return progress overwrites inside a single line by keeping
+/// only the final non-empty segment after `\r` (dropping spinner frames).
+priv fn collapse_cr(line: str) -> str {
+    if !line.contains("\r") {
+        return line.clone()
+    }
+    let parts = line.split("\r")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let part = parts[i].trim()
+        if !part.is_empty() {
+            return part
+        }
+    }
+    ""
+}
+
+/// Strip ANSI escapes, normalize line endings and carriage-return overwrites,
+/// and return non-empty trimmed lines.
+pub fn normalize_lines(raw: str) -> Vec<str> {
+    let clean = strip_ansi(raw)
+    let normalized = clean.replace("\r\n", "\n")
+    let raw_lines = normalized.split("\n")
+    let out: Vec<str> = []
+    for line in raw_lines {
+        let collapsed = collapse_cr(line)
+        let trimmed = collapsed.trim()
+        if !trimmed.is_empty() {
+            out.push(move trimmed)
+        }
+    }
+    out
+}
+
+priv struct Location {
+    file: str
+    line: Option<u64>
+    rest: str
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn looks_like_file_path(s: str) -> bool {
+    if s.is_empty() || s.contains(" ") || s.contains("\t") {
+        return false
+    }
+    if s.starts_with("http:") || s.starts_with("https:") {
+        return false
+    }
+    s.contains("/") || s.contains(".")
+}
+
+/// Parse `path:line[:col][: rest]` at the start of `text`.
+priv fn parse_colon_location(text: str) -> Option<Location> {
+    let c1 = try { text.find(":")? } catch { std.NotFound => return .None }
+    if c1 == 0 {
+        return .None
+    }
+    let file = text[0..c1]
+    if !looks_like_file_path(file) {
+        return .None
+    }
+    let after1 = text[c1 + 1..text.len()]
+    let end_num: u64 = 0
+    while end_num < after1.len() {
+        let ch = after1.byte(end_num)
+        if ch < '0' || ch > '9' {
+            break
+        }
+        end_num += 1
+    }
+    if end_num == 0 {
+        return .None
+    }
+    let line_num = parse_u64_opt(after1[0..end_num])
+    if line_num is .None {
+        return .None
+    }
+    let pos = c1 + 1 + end_num
+    // Optional `:col`
+    if pos < text.len() && text.byte(pos) == ':' {
+        let col_start = pos + 1
+        let col_end = col_start
+        while col_end < text.len() {
+            let ch = text.byte(col_end)
+            if ch < '0' || ch > '9' {
+                break
+            }
+            col_end += 1
+        }
+        if col_end > col_start {
+            pos = col_end
+        }
+    }
+    if pos < text.len() && text.byte(pos) == ':' {
+        pos += 1
+    }
+    .Some(Location {
+        file: file.clone(),
+        line: line_num,
+        rest: text[pos..text.len()].trim(),
+    })
+}
+
+/// Parse `--> path:line[:col]` (Rust/Blood caret location lines).
+priv fn parse_arrow_location(line: str) -> Option<Location> {
+    if !line.starts_with("-->") {
+        return .None
+    }
+    let inner = line[3..line.len()].trim()
+    parse_colon_location(inner)
+}
+
+/// Parse Python traceback location `File "path", line N...`.
+priv fn parse_python_location(line: str) -> Option<Location> {
+    if !line.starts_with("File \"") {
+        return .None
+    }
+    let rest = line[6..line.len()]
+    let q = try { rest.find("\"")? } catch { std.NotFound => return .None }
+    let file = rest[0..q]
+    let after_q = rest[q + 1..rest.len()]
+    let idx = try { after_q.find("line ")? } catch { std.NotFound => return .None }
+    let after_line = after_q[idx + 5..after_q.len()]
+    let n_end: u64 = 0
+    while n_end < after_line.len() {
+        let ch = after_line.byte(n_end)
+        if ch < '0' || ch > '9' {
+            break
+        }
+        n_end += 1
+    }
+    let line_num = parse_u64_opt(after_line[0..n_end])
+    .Some(Location {
+        file: file.clone(),
+        line: line_num,
+        rest: "",
+    })
+}
+
+priv fn classify_line(line: str) -> Option<Severity> {
+    let lower = std.text.ascii_lower_str(line)
+    if lower.starts_with("error:")
+        || lower.starts_with("error[")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("panic:")
+        || lower.starts_with("blood failure:")
+        || lower.starts_with("fail ")
+        || lower.starts_with("failed ")
+        || lower.starts_with("assertion_failed")
+        || lower.starts_with("assertionerror")
+        || lower.contains(": error:")
+        || lower.contains(": fatal error:")
+        || lower.contains("panicked at")
+        || lower.contains("assertion failed")
+        || lower.contains("assertion_failed:")
+        || (lower.starts_with("test ") && lower.ends_with("... failed"))
+        || (lower.starts_with("e   ") && lower.contains("error"))
+    {
+        return .Some(.Error)
+    }
+    if lower.starts_with("warning:")
+        || lower.starts_with("warning[")
+        || lower.starts_with("warn:")
+        || lower.starts_with("warn ")
+        || lower.contains(": warning:")
+    {
+        return .Some(.Warning)
+    }
+    .None
+}
+
+priv fn strip_severity_prefix(msg: str) -> str {
+    let trimmed = msg.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("error:") {
+        return trimmed[6..trimmed.len()].trim()
+    }
+    if lower.starts_with("warning:") {
+        return trimmed[8..trimmed.len()].trim()
+    }
+    trimmed
+}
+
+priv fn add_finding(
+    mut groups: Vec<Group>,
+    mut group_idx: Map<str, u64>,
+    mut seen_keys: Map<str, (u64, u64)>,
+    file: str,
+    line: Option<u64>,
+    severity: Severity,
+    message: str,
+    opts: Options,
+) -> bool {
+    let sev_tag = if severity is .Error { "E" } else { "W" }
+    let line_tag = match line {
+        .Some(n) => "$n"
+        .None => "-"
+    }
+    let key = "$file|$line_tag|$sev_tag|$message"
+    if seen_keys.lookup(key) is .Some((gi, fi)) {
+        if gi < groups.len() {
+            if severity is .Error {
+                groups[gi].error_count += 1
+            } else {
+                groups[gi].warning_count += 1
+            }
+            if fi < groups[gi].findings.len() {
+                groups[gi].findings[fi].count += 1
+            }
+        }
+        return true
+    }
+
+    let gi: u64 = match group_idx.lookup(file) {
+        .Some(idx) => idx
+        .None => {
+            if groups.len() >= opts.max_groups {
+                return false
+            }
+            let next_i = groups.len()
+            group_idx.insert(file.clone(), next_i)
+            groups.push(Group {
+                file: file.clone(),
+                error_count: 0,
+                warning_count: 0,
+                findings: [],
+            })
+            next_i
+        }
+    }
+
+    if severity is .Error {
+        groups[gi].error_count += 1
+    } else {
+        groups[gi].warning_count += 1
+    }
+
+    if groups[gi].findings.len() < opts.max_items_per_group {
+        let fi = groups[gi].findings.len()
+        groups[gi].findings.push(Finding {
+            severity,
+            line,
+            message: message.clone(),
+            count: 1,
+        })
+        seen_keys.insert(move key, (gi, fi))
+    }
+    false
+}
+
+/// Compress a raw build or test log into a deduplicated, grouped `Verdict`.
+pub fn compress(raw: str, opts: Options = Options {}) -> Verdict {
+    let clean = strip_ansi(raw)
+    let normalized = clean.replace("\r\n", "\n")
+    let raw_split = normalized.split("\n")
+    let raw_lines = if raw.is_empty() { 0 } else { raw_split.len() }
+
+    let lines = normalize_lines(raw)
+    let kept_lines = lines.len()
+
+    let groups: Vec<Group> = []
+    let group_idx = Map.new<str, u64>()
+    let seen_keys = Map.new<str, (u64, u64)>()
+
+    let error_count: u64 = 0
+    let warning_count: u64 = 0
+    let suppressed_duplicates: u64 = 0
+
+    let pending_file: Option<str> = .None
+    let pending_line: Option<u64> = .None
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+
+        // Track Python traceback file headers for the following error line.
+        if parse_python_location(line) is .Some(py_loc) {
+            pending_file = .Some(py_loc.file)
+            pending_line = py_loc.line
+            i += 1
+            continue
+        }
+
+        if classify_line(line) is .Some(sev) {
+            if sev is .Warning && !opts.include_warnings {
+                i += 1
+                continue
+            }
+            if sev is .Error {
+                error_count += 1
+            } else {
+                warning_count += 1
+            }
+
+            let file: str = "(general)"
+            let line_no: Option<u64> = .None
+            let msg: str = strip_severity_prefix(line)
+
+            if parse_colon_location(line) is .Some(loc) {
+                file = loc.file
+                line_no = loc.line
+                msg = if loc.rest.is_empty() {
+                    line.clone()
+                } else {
+                    strip_severity_prefix(loc.rest)
+                }
+            } else if i + 1 < lines.len() && parse_arrow_location(lines[i + 1]) is .Some(arrow) {
+                file = arrow.file
+                line_no = arrow.line
+                i += 1
+            } else if pending_file is .Some(pf) {
+                file = pf.clone()
+                line_no = pending_line
+                pending_file = .None
+                pending_line = .None
+            }
+
+            let was_dup = add_finding(
+                mut groups,
+                mut group_idx,
+                mut seen_keys,
+                file,
+                line_no,
+                sev,
+                msg,
+                opts,
+            )
+            if was_dup {
+                suppressed_duplicates += 1
+            }
+        }
+        i += 1
+    }
+
+    let tail: Vec<str> = []
+    if opts.tail_lines > 0 && !lines.is_empty() {
+        let start = if lines.len() > opts.tail_lines {
+            lines.len() - opts.tail_lines
+        } else {
+            0
+        }
+        for j in start..lines.len() {
+            tail.push(lines[j].clone())
+        }
+    }
+
+    Verdict {
+        ok: error_count == 0,
+        raw_lines,
+        kept_lines,
+        error_count,
+        warning_count,
+        suppressed_duplicates,
+        groups,
+        tail,
+    }
+}
+
+/// Render a `Verdict` as compact, agent-friendly plain text.
+pub fn format_text(v: Verdict) -> str {
+    let b = std.bytes.Bytes.new()
+    let status = if v.ok { "OK" } else { "FAIL" }
+    b.push_str(
+        "$status: ${v.error_count} error(s), ${v.warning_count} warning(s) (${v.raw_lines} raw -> ${v.kept_lines} clean lines, ${v.suppressed_duplicates} duplicate(s) collapsed)\n",
+    )
+    for g in v.groups {
+        b.push_str("\n[${g.file}] (${g.error_count}e/${g.warning_count}w)\n")
+        for f in g.findings {
+            let tag = if f.severity is .Error { "E" } else { "W" }
+            let loc = match f.line {
+                .Some(n) => "L$n "
+                .None => ""
+            }
+            let mult = if f.count > 1 { " (x${f.count})" } else { "" }
+            b.push_str("  $tag $loc${f.message}$mult\n")
+        }
+    }
+    if v.groups.is_empty() && !v.tail.is_empty() {
+        b.push_str("\nTail:\n")
+        for t in v.tail {
+            b.push_str("  $t\n")
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Encode a `Verdict` as compact JSON.
+pub fn format_json(v: Verdict) -> str {
+    std.json.encode<Verdict>(v)
+}

@@ -1,0 +1,104 @@
+namespace bloodywork
+
+test "cli parses compress, status, and mcp subcommands" {
+    let c1 = cli.parse<Command>(["compress", "--json", "--no-warnings", "--tail", "5", "build.log"])?
+    assert c1 is .Compress {
+        file: .Some("build.log"),
+        json: true,
+        no_warnings: true,
+        max_groups: 20,
+        tail_lines: 5,
+    }
+
+    let c2 = cli.parse<Command>(["mcp"])?
+    assert c2 is .Mcp
+
+    let c3 = cli.parse<Command>(["status", "--json"])?
+    assert c3 is .Status { json: true }
+}
+
+test "run_compress reads from MemFs and emits JSON verdict" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text(
+            "ci.log",
+            "\x1b[31msrc/app.blood:14:2: error: missing field\x1b[0m\nsrc/app.blood:14:2: error: missing field\n",
+        )?
+        let opts = bloodywork.compress.Options {
+            max_groups: 20,
+            tail_lines: 5,
+            include_warnings: true,
+        }
+        let code = run_compress(.Some("ci.log"), true, opts)
+        assert code == 1
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let out = std.sys.Stdio.Capture.stdout_text()?.trim()
+        let v = std.json.decode<bloodywork.compress.Verdict>(out)?
+        assert !v.ok
+        assert v.error_count == 2
+        assert v.suppressed_duplicates == 1
+        assert v.groups.len() == 1
+        assert v.groups[0].file == "src/app.blood"
+    }
+}
+
+test "sans-io mcp session serves initialize, tools/list, and compress_output" {
+    let session = new_mcp_session()?
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+    let ready_note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+    let call_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"compress_output","arguments":{"input":"\u001b[31msrc/x.blood:9:1: error: boom\u001b[0m\nsrc/x.blood:9:1: error: boom\n"}}}"#
+    let status_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bloodywork_status","arguments":{}}}"#
+
+    assert session.feed(init_req) is .None
+    assert session.feed(ready_note) is .Some(.Initialized)
+    assert session.feed(list_req) is .None
+    if session.feed(call_req) is .Some(ev) {
+        handle_mcp_event(mut session, move ev)
+    } else {
+        assert false
+    }
+    if session.feed(status_req) is .Some(ev) {
+        handle_mcp_event(mut session, move ev)
+    } else {
+        assert false
+    }
+
+    let frames = session.take_outbound()
+    assert frames.len() == 4
+    let list_json = frames[1].bytes.to_str()?
+    let call_json = frames[2].bytes.to_str()?
+    let status_json = frames[3].bytes.to_str()?
+    assert list_json.contains("compress_output")
+    assert list_json.contains("bloodywork_status")
+    assert call_json.contains(r#""error_count":2"#)
+    assert call_json.contains(r#""suppressed_duplicates":1"#)
+    assert call_json.contains(r#""src/x.blood""#)
+    assert status_json.contains(r#""bloodywork.compress""#)
+}
+
+test "serve_mcp handles initialize, tools/list, and compress_output end-to-end" {
+    provide { std.sys.Stdio.Capture } {
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+        let ready_note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+        let call_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"compress_output","arguments":{"input":"\u001b[31msrc/x.blood:9:1: error: boom\u001b[0m\nsrc/x.blood:9:1: error: boom\n"}}}"#
+        let status_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bloodywork_status","arguments":{}}}"#
+
+        std.sys.Stdio.Capture.feed_text("$init_req\n$ready_note\n$list_req\n$call_req\n$status_req\n")
+
+        let code = serve_mcp()
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 4
+        assert lines[1].contains("compress_output")
+        assert lines[1].contains("bloodywork_status")
+        assert lines[2].contains(r#""error_count":2"#)
+        assert lines[2].contains(r#""suppressed_duplicates":1"#)
+        assert lines[2].contains(r#""src/x.blood""#)
+        assert lines[3].contains(r#""bloodywork.compress""#)
+    }
+}

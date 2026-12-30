@@ -1,0 +1,6 @@
+/// `bloodywork.impact`: symbol-level Git diff and caller impact analyzer.
+Package {
+    name: "bloodywork.impact"
+    version: "0.1.0"
+    caps: [.Env, .Fs]
+}

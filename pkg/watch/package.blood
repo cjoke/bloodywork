@@ -1,0 +1,6 @@
+/// `bloodywork.watch`: live background workspace watcher and incremental diagnostics cache.
+Package {
+    name: "bloodywork.watch"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+}

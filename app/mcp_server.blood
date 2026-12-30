@@ -1,0 +1,162 @@
+/// MCP stdio server exposing bloodywork capabilities as structured tools.
+namespace bloodywork
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CompressArgs {
+    input: str
+    include_warnings: Option<bool> = .None
+    max_groups: Option<u64> = .None
+    max_items_per_group: Option<u64> = .None
+    tail_lines: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModuleInfo {
+    pub name: str
+    pub status: str
+    pub caps: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusReport {
+    pub server: str
+    pub version: str
+    pub modules: Vec<ModuleInfo>
+}
+
+pub fn build_status_report() -> StatusReport {
+    StatusReport {
+        server: "bloodywork",
+        version: "0.1.0",
+        modules: [
+            ModuleInfo { name: "bloodywork.compress", status: "ready", caps: [] },
+            ModuleInfo {
+                name: "bloodywork.codemap",
+                status: "scaffold",
+                caps: ["Fs", "Random"],
+            },
+            ModuleInfo {
+                name: "bloodywork.impact",
+                status: "scaffold",
+                caps: ["Env", "Fs"],
+            },
+            ModuleInfo {
+                name: "bloodywork.memory",
+                status: "scaffold",
+                caps: ["Clock", "Fs", "Random"],
+            },
+            ModuleInfo {
+                name: "bloodywork.watch",
+                status: "scaffold",
+                caps: ["Clock", "Env", "Fs", "Process", "Scheduler"],
+            },
+        ],
+    }
+}
+
+priv fn read_only_annotations(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let compress_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"input":{"type":"string","description":"Raw build or test log output to compress"},"include_warnings":{"type":"boolean","description":"Include warnings in grouped output (default true)"},"max_groups":{"type":"integer","minimum":1,"description":"Maximum file groups to retain (default 20)"},"max_items_per_group":{"type":"integer","minimum":1,"description":"Maximum deduplicated findings per file (default 8)"},"tail_lines":{"type":"integer","minimum":0,"description":"Number of clean trailing lines to preserve (default 10)"}},"required":["input"]}"#,
+    )?
+    let compress_tool = mcp.Tool.new(
+        "compress_output",
+        "Strip ANSI escapes, collapse progress overwrites, and group/deduplicate compiler and test errors into a compact structured verdict.",
+        move compress_schema,
+    ).with_annotations(read_only_annotations("Compress Build/Test Output"))
+
+    let status_tool = mcp.Tool.new(
+        "bloodywork_status",
+        "Report available bloodywork modules, readiness status, and least-privilege capabilities.",
+        mcp.Schema.empty_object(),
+    ).with_annotations(read_only_annotations("Bloodywork Status"))
+
+    mcp.Catalog.new(tools: [move compress_tool, move status_tool])?
+}
+
+priv fn handle_compress_tool(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    match try call.decode<CompressArgs>() {
+        .Ok(args) => {
+            let defaults = bloodywork.compress.Options {}
+            let opts = bloodywork.compress.Options {
+                max_groups: args.max_groups ?? defaults.max_groups,
+                max_items_per_group: args.max_items_per_group ?? defaults.max_items_per_group,
+                tail_lines: args.tail_lines ?? defaults.tail_lines,
+                include_warnings: args.include_warnings ?? defaults.include_warnings,
+            }
+            let verdict = bloodywork.compress.compress(args.input, opts)
+            try {
+                mcp.Tool.Result.structured<bloodywork.compress.Verdict>(verdict)?
+            } catch {
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_status_tool() -> mcp.Tool.Result {
+    let report = build_status_report()
+    try {
+        mcp.Tool.Result.structured<StatusReport>(report)?
+    } catch {
+        mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+    }
+}
+
+/// Create a configured sans-I/O `mcp.Session` for `bloodywork`.
+pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_mcp_catalog()?
+    mcp.Session.new(
+        mcp.Session.Config.new("bloodywork", "0.1.0"),
+        move catalog,
+    )?
+}
+
+/// Handle one sans-I/O `mcp.Event` produced by `session`.
+pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) {
+    match move event {
+        .CallTool(call) => {
+            let id = call.id
+            let name = call.name.clone()
+            let result = match name {
+                "compress_output" => handle_compress_tool(call)
+                "bloodywork_status" => handle_status_tool()
+                _ => mcp.Tool.Result.error("unknown tool: $name")
+            }
+            let _ = session.reply_tool(id, move result)
+        }
+        _ => ()
+    }
+}
+
+/// Serve bloodywork MCP tools over newline-delimited JSON-RPC on stdio.
+pub fn serve_mcp() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = new_mcp_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            handle_mcp_event(mut session, move event)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodywork mcp: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodywork mcp: $message")
+            1
+        }
+    }
+}

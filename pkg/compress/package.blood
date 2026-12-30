@@ -1,0 +1,8 @@
+/// `bloodywork.compress`: pure test & build output compressor (ANSI stripping,
+/// error deduplication, root-cause grouping, compact JSON verdicts).
+Package {
+    name: "bloodywork.compress"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "ansi", source: .Blood }]
+}

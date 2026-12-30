@@ -1,0 +1,9 @@
+namespace bloodywork.memory
+
+pub fn greet() -> str {
+    "hello from bloodywork.memory\n"
+}
+
+test "greets" {
+    assert greet() == "hello from bloodywork.memory\n"
+}

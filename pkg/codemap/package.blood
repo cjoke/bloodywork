@@ -1,0 +1,6 @@
+/// `bloodywork.codemap`: multi-language AST symbol mapper, slicer, and reference finder.
+Package {
+    name: "bloodywork.codemap"
+    version: "0.1.0"
+    caps: [.Fs, .Random]
+}

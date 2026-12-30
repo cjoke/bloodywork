@@ -1,0 +1,9 @@
+namespace bloodywork.watch
+
+pub fn greet() -> str {
+    "hello from bloodywork.watch\n"
+}
+
+test "greets" {
+    assert greet() == "hello from bloodywork.watch\n"
+}

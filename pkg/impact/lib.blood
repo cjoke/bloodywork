@@ -1,0 +1,9 @@
+namespace bloodywork.impact
+
+pub fn greet() -> str {
+    "hello from bloodywork.impact\n"
+}
+
+test "greets" {
+    assert greet() == "hello from bloodywork.impact\n"
+}

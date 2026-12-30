@@ -1,0 +1,9 @@
+namespace bloodywork.codemap
+
+pub fn greet() -> str {
+    "hello from bloodywork.codemap\n"
+}
+
+test "greets" {
+    assert greet() == "hello from bloodywork.codemap\n"
+}

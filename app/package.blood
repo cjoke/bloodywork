@@ -1,0 +1,16 @@
+/// `bloodywork`: unified CLI and MCP server wiring the 5 workspace capability packages.
+Package {
+    name: "bloodywork"
+    version: "0.1.0"
+    entry: "bloodywork.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodywork.codemap", caps: [.Fs, .Random] }
+        Dep { name: "bloodywork.compress", caps: [] }
+        Dep { name: "bloodywork.impact", caps: [.Env, .Fs] }
+        Dep { name: "bloodywork.memory", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "bloodywork.watch", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

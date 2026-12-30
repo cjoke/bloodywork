@@ -1,0 +1,123 @@
+namespace bloodywork.compress
+
+test "strip_ansi removes SGR colors and OSC titles" {
+    let raw = "\x1b[31merror:\x1b[0m \x1b]0;title\x07boom\n"
+    let clean = strip_ansi(raw)
+    assert clean == "error: boom\n"
+    assert !clean.contains("\x1b")
+}
+
+test "normalize_lines collapses carriage-return spinner overwrites" {
+    let raw = "Compiling 1/3\rCompiling 2/3\rCompiling 3/3\r\nDone\n\n"
+    let lines = normalize_lines(raw)
+    assert lines.len() == 2
+    assert lines[0] == "Compiling 3/3"
+    assert lines[1] == "Done"
+}
+
+test "compress groups compiler errors by file and deduplicates repeats" {
+    let log = "\x1b[1;31msrc/main.blood:42:5: error: type mismatch\x1b[0m\n"
+    log.push("src/main.blood:42:5: error: type mismatch\n")
+    log.push("src/main.blood:42:5: error: type mismatch\n")
+    log.push("src/main.blood:10:1: warning: unused variable\n")
+    log.push("src/lib.blood:7:3: error: unknown symbol\n")
+
+    let v = compress(log)
+    assert !v.ok
+    assert v.error_count == 4
+    assert v.warning_count == 1
+    assert v.suppressed_duplicates == 2
+    assert v.groups.len() == 2
+
+    assert v.groups[0].file == "src/main.blood"
+    assert v.groups[0].error_count == 3
+    assert v.groups[0].warning_count == 1
+    assert v.groups[0].findings.len() == 2
+    assert v.groups[0].findings[0].line == .Some(42)
+    assert v.groups[0].findings[0].count == 3
+    assert v.groups[0].findings[0].message == "type mismatch"
+
+    assert v.groups[1].file == "src/lib.blood"
+    assert v.groups[1].error_count == 1
+    assert v.groups[1].findings[0].line == .Some(7)
+}
+
+test "compress attaches Rust and Blood arrow locations" {
+    let log = "error[E0308]: mismatched types\n"
+    log.push("  --> compiler/check.blood:99:12\n")
+    log.push("warning: dead code\n")
+    log.push("  --> compiler/check.blood:12:1\n")
+
+    let v = compress(log)
+    assert !v.ok
+    assert v.error_count == 1
+    assert v.warning_count == 1
+    assert v.groups.len() == 1
+    assert v.groups[0].file == "compiler/check.blood"
+    assert v.groups[0].findings[0].line == .Some(99)
+    assert v.groups[0].findings[1].line == .Some(12)
+}
+
+test "compress attaches Python traceback locations" {
+    let log = "Traceback (most recent call last):\n"
+    log.push("  File \"app/server.py\", line 88, in handle\n")
+    log.push("AssertionError: expected 200\n")
+
+    let v = compress(log)
+    assert !v.ok
+    assert v.error_count == 1
+    assert v.groups.len() == 1
+    assert v.groups[0].file == "app/server.py"
+    assert v.groups[0].findings[0].line == .Some(88)
+}
+
+test "compress respects include_warnings=false and preserves tail on clean log" {
+    let log = "running 3 tests\nwarning: deprecated flag\nall tests passed\n"
+    let v = compress(log, Options { include_warnings: false, tail_lines: 2 })
+    assert v.ok
+    assert v.error_count == 0
+    assert v.warning_count == 0
+    assert v.groups.is_empty()
+    assert v.tail.len() == 2
+    assert v.tail[1] == "all tests passed"
+
+    let text = format_text(v)
+    assert text.starts_with("OK: 0 error(s), 0 warning(s)")
+    assert text.contains("Tail:")
+}
+
+test "Verdict round-trips through JSON" {
+    let v = compress("src/a.blood:5:1: error: bad token\n")
+    let encoded = format_json(v)
+    let decoded = std.json.decode<Verdict>(encoded)?
+    assert decoded == v
+}
+
+test "compress never emits ESC bytes and counts match groups" (seed: u64, mut random: std.Tape) {
+    let lines_n = random.pick(25)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..lines_n {
+        let kind = random.pick(5)
+        match kind {
+            0 => buf.push_str("\x1b[31msrc/a.blood:12:1: error: boom\x1b[0m\n")
+            1 => buf.push_str("\x1b[33msrc/b.blood:3:1: warning: note\x1b[0m\n")
+            2 => buf.push_str("step 1\rstep 2\n")
+            3 => buf.push_str("plain output line\n")
+            _ => buf.push_str("\n")
+        }
+    }
+    let raw = buf.into_str_lossy()
+    let v = compress(raw, Options { max_groups: 64, max_items_per_group: 64 })
+    let text = format_text(v)
+    assert !text.contains("\x1b")
+
+    let sum_e: u64 = 0
+    let sum_w: u64 = 0
+    for g in v.groups {
+        sum_e += g.error_count
+        sum_w += g.warning_count
+    }
+    assert sum_e == v.error_count
+    assert sum_w == v.warning_count
+    assert v.ok == (v.error_count == 0)
+}

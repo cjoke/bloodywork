@@ -1,0 +1,120 @@
+/// `bloodywork` CLI entry point and subcommand dispatcher.
+namespace bloodywork
+
+/// Top-level `bloodywork` CLI subcommands.
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodywork",
+    about: "Fast, least-privilege native CLI and MCP suite for AI-assisted development",
+    version: "0.1.0",
+)
+pub enum Command {
+    @cli.Command(help: "Compress noisy compiler or test output into a compact verdict")
+    Compress {
+        @cli.Command(positional: true, help: "Input log file (reads stdin when omitted)")
+        file: Option<str>
+        @cli.Command(help: "Emit compact JSON instead of human-readable text")
+        json: bool
+        @cli.Command(long: "no-warnings", help: "Omit warnings from grouped findings")
+        no_warnings: bool
+        @cli.Command(long: "max-groups", help: "Maximum file groups to emit", default: "20")
+        max_groups: u64
+        @cli.Command(long: "tail", help: "Trailing clean lines to keep", default: "10")
+        tail_lines: u64
+    }
+    @cli.Command(help: "Run the newline-delimited JSON-RPC MCP server over stdio")
+    Mcp
+    @cli.Command(help: "Show workspace modules and least-privilege capability status")
+    Status {
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
+}
+
+pub fn run_compress(
+    file: Option<str>,
+    as_json: bool,
+    opts: bloodywork.compress.Options,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try {
+        match file {
+            .Some(path) => std.sys.Fs.read_text(path)?
+            .None => std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodywork compress: $kind ($path)")
+            return 1
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("bloodywork compress: invalid UTF-8 at byte $at")
+            return 1
+        }
+    }
+
+    let verdict = bloodywork.compress.compress(raw, opts)
+    let out = if as_json {
+        let j = bloodywork.compress.format_json(verdict)
+        "$j\n"
+    } else {
+        bloodywork.compress.format_text(verdict)
+    }
+
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodywork compress: $kind ($path)")
+            return 1
+        }
+    }
+    if verdict.ok { 0 } else { 1 }
+}
+
+pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
+    let report = build_status_report()
+    let out = if as_json {
+        let j = std.json.encode<StatusReport>(report)
+        "$j\n"
+    } else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("${report.server} ${report.version}\n")
+        for m in report.modules {
+            let caps_text = if m.caps.is_empty() {
+                "pure (caps: [])"
+            } else {
+                std.text.join(m.caps, ", ")
+            }
+            b.push_str("- ${m.name} [${m.status}] — $caps_text\n")
+        }
+        b.into_str_lossy()
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodywork status: $kind ($path)")
+            1
+        }
+    }
+}
+
+pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match cmd {
+        .Compress { file, json, no_warnings, max_groups, tail_lines } => {
+            let opts = bloodywork.compress.Options {
+                max_groups,
+                tail_lines,
+                include_warnings: !no_warnings,
+            }
+            run_compress(file, json, opts)
+        }
+        .Mcp => serve_mcp()
+        .Status { json } => run_status(json)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    cli.run_as<Command>("bloodywork", "0.1.0") { cmd => dispatch(cmd) }
+}

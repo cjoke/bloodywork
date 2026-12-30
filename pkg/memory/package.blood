@@ -1,0 +1,6 @@
+/// `bloodywork.memory`: fast local SQLite project knowledge and session memory index.
+Package {
+    name: "bloodywork.memory"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random]
+}
