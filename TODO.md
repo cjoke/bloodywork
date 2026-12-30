@@ -82,12 +82,12 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 
 *Live background workspace watcher and incremental diagnostics cache.*
 
-- [ ] Add `watch`, `pty`, and `bloodywork.compress` dependencies
-- [ ] Implement debounced `.gitignore`-aware file watcher loop
-- [ ] Run configured check/test commands on change, compressing output through `bloodywork.compress`
-- [ ] Maintain latest per-target diagnostic snapshot (status, timestamp, changed files, grouped errors)
-- [ ] Add deterministic concurrency tests with `std.tasks.Tasks.Deterministic` and `SimClock`
-- [ ] Wire `bloodywork watch` CLI and MCP tool `watch_diagnostics`
+- [x] Add `watch` and `bloodywork.compress` dependencies (pure-Blood `inotify`/FSEvents/IOCP + `std.sys.Process`, zero C files)
+- [x] Implement debounced `.gitignore`-aware file watcher loop (`watch_loop`, ignoring `.bloodywork/` self-writes)
+- [x] Run configured check/test commands on change (or on demand), compressing stdout+stderr through `bloodywork.compress`
+- [x] Maintain latest JSON diagnostic snapshot cache (`.bloodywork/watch.json`: status, timestamp, elapsed ms, changed files, grouped errors)
+- [x] Add deterministic tests with `MemFs`, `Clock.Fixed`, `Env.Empty`, and `Process.Test`
+- [x] Wire `bloodywork watch` CLI (`--once` and live loop) and MCP tool `watch_diagnostics`
 
 ---
 

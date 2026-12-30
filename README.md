@@ -12,7 +12,7 @@ Each capability lives in its own workspace package with explicit least-privilege
 | `bloodywork.codemap` | Multi-language symbol mapper, slicer, and reference lookup (`walk` + `fuzzy`) | `[.Env, .Fs, .Random]` |
 | `bloodywork.impact` | Symbol-level Git diff and affected-caller analyzer (`git` + `diff` + `codemap`) | `[.Env, .Fs, .Random]` |
 | `bloodywork.memory` | Local SQLite project knowledge & decision index (`sql` + `fuzzy`, storage-agnostic over `sql.Db`) | `[.Clock]` |
-| `bloodywork.watch` | Live background workspace watcher & diagnostics cache (`watch` + `pty`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
+| `bloodywork.watch` | Live background workspace watcher & compressed diagnostics cache (`watch` + `std.sys.Process` + `compress`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
 | `bloodywork` (`app/`) | Unified CLI and `mcp.stdio` server wiring the 5 packages | union of member caps + `.Stdio` |
 
 ## Commands

@@ -9,9 +9,10 @@ Package {
         Dep { name: "bloodywork.compress", caps: [] }
         Dep { name: "bloodywork.impact", caps: [.Env, .Fs, .Random], allow_ffi: true }
         Dep { name: "bloodywork.memory", caps: [.Clock] }
-        Dep { name: "bloodywork.watch", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "bloodywork.watch", caps: [.Clock, .Env, .Fs, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
+    ffi: Ffi {}
 }

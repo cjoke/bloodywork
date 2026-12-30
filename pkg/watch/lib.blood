@@ -1,9 +1,291 @@
+/// Live background workspace watcher and incremental compressed diagnostics cache.
+///
+/// Uses `pkg/watch` (pure-Blood `inotify`/FSEvents/IOCP with `.gitignore` support),
+/// runs configured check/test commands via `std.sys.Process`, compresses output through
+/// `bloodywork.compress`, and persists structured diagnostic snapshots for instant CLI/MCP lookup.
 namespace bloodywork.watch
 
-pub fn greet() -> str {
-    "hello from bloodywork.watch\n"
+/// Error raised by watcher or snapshot operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
 }
 
-test "greets" {
-    assert greet() == "hello from bloodywork.watch\n"
+/// Configuration for a workspace check/watch session.
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    pub root: str = "."
+    pub cmd: str = "blood check"
+    pub snapshot_path: str = ".bloodywork/watch.json"
+    pub debounce_ms: u64 = 150
+    pub timeout_ms: u64 = 30_000
+    /// Maximum change batches to process after the initial check (`0` = watch indefinitely).
+    pub max_cycles: u64 = 0
+}
+
+/// Compressed diagnostic snapshot from one check run.
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub root: str
+    pub cmd: str
+    pub run_number: u64
+    pub updated_at: i64
+    pub elapsed_ms: u64
+    pub exit_code: i64
+    pub timed_out: bool
+    pub ok: bool
+    pub changed_files: Vec<str>
+    pub verdict: bloodywork.compress.Verdict
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn exit_to_i64(st: std.sys.Exit) -> i64 {
+    match st {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0i64 - number.to_i64()
+        .Unknown => 1i64
+    }
+}
+
+priv fn combine_output(stdout: str, stderr: str) -> str {
+    if stderr.is_empty() {
+        return stdout.clone()
+    }
+    if stdout.is_empty() {
+        return stderr.clone()
+    }
+    "$stdout\n$stderr"
+}
+
+/// Run `cfg.cmd` once inside `cfg.root` and compress its stdout/stderr into a `Snapshot`.
+pub fn run_check(
+    cfg: Config,
+    run_number: u64,
+    changed_files: [str],
+) -> Snapshot needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { Error } {
+    let base_cmd = std.sys.shell_command(cfg.cmd)
+    let timeout_ns = cfg.timeout_ms.saturating_mul(1_000_000u64)
+    let cmd = std.sys.Command {
+        cwd: cfg.root.clone(),
+        timeout_ns,
+        ..base_cmd
+    }
+
+    let res_out: (i64, u64, bool, str) = try {
+        let out = std.sys.Process.run(cmd)?
+        (exit_to_i64(out.status), out.elapsed_ms, out.timed_out, combine_output(out.stdout, out.stderr))
+    } catch {
+        std.sys.Nonzero { output } => {
+            (
+                exit_to_i64(output.status),
+                output.elapsed_ms,
+                output.timed_out,
+                combine_output(output.stdout, output.stderr),
+            )
+        }
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            (124i64, cfg.timeout_ms, true, "error: command timed out after ${cfg.timeout_ms}ms: ${cfg.cmd}\n")
+        }
+        std.sys.IoError { kind, path } => {
+            fail Error { message: "failed to run '${cfg.cmd}': $kind ($path)" }
+        }
+    }
+
+    let exit_code = res_out.0
+    let elapsed_ms = res_out.1
+    let timed_out = res_out.2
+    let raw_out = res_out.3
+
+    let verdict = bloodywork.compress.compress(raw_out)
+    let ok = exit_code == 0i64 && !timed_out && verdict.ok
+
+    let files_copy: Vec<str> = []
+    for f in changed_files {
+        files_copy.push(f.clone())
+    }
+
+    Snapshot {
+        root: cfg.root.clone(),
+        cmd: cfg.cmd.clone(),
+        run_number,
+        updated_at: now_unix_secs(),
+        elapsed_ms,
+        exit_code,
+        timed_out,
+        ok,
+        changed_files: files_copy,
+        verdict,
+    }
+}
+
+/// Persist `snap` as JSON at `path`, creating parent directories as needed.
+pub fn save_snapshot(path: str, snap: Snapshot) needs { std.sys.Fs } fails { Error } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound => .None
+    }
+    if parent is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail Error { message: "failed to create snapshot dir: $kind ($ep)" }
+                }
+            }
+        }
+    }
+    let encoded = format_snapshot_json(snap)
+    try {
+        std.sys.write_text(path, "$encoded\n")?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail Error { message: "failed to write snapshot: $kind ($ep)" }
+        }
+    }
+}
+
+/// Load a cached `Snapshot` from `path`, returning `.None` if no snapshot exists yet.
+pub fn load_snapshot(path: str) -> Option<Snapshot> needs { std.sys.Fs } fails { Error } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path: ep } => {
+            fail Error { message: "failed to read snapshot: $kind ($ep)" }
+        }
+        std.Malformed { at } => {
+            fail Error { message: "snapshot '$path' has invalid UTF-8 at byte $at" }
+        }
+    }
+    try {
+        .Some(std.json.decode<Snapshot>(text.trim())?)
+    } catch {
+        e => fail Error { message: "failed to decode snapshot '$path': $e" }
+    }
+}
+
+/// Run `cfg.cmd` once, increment `run_number` over any existing snapshot, and persist it.
+pub fn run_once_and_save(
+    cfg: Config,
+    changed_files: [str] = [],
+) -> Snapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let prev_run: u64 = match load_snapshot(cfg.snapshot_path)? {
+        .Some(prev) => prev.run_number
+        .None => 0u64
+    }
+    let snap = run_check(cfg, prev_run + 1u64, changed_files)?
+    save_snapshot(cfg.snapshot_path, snap)?
+    snap
+}
+
+priv fn should_ignore_changed_path(path: str, snapshot_path: str) -> bool {
+    if path.contains("/.bloodywork/") || path.ends_with("/.bloodywork") {
+        return true
+    }
+    if !snapshot_path.is_empty() && path.ends_with(snapshot_path) {
+        return true
+    }
+    false
+}
+
+/// Watch `cfg.root` recursively for `.gitignore`-visible edits, re-running `cfg.cmd` on each
+/// debounced batch and refreshing `cfg.snapshot_path`. Returns the final `Snapshot`.
+pub fn watch_loop(
+    cfg: Config,
+) -> Snapshot needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let wcfg = watch.Config {
+        ignore: [".git", ".blood", ".bloodywork", "node_modules", "target", ".venv", "__pycache__"],
+        coalesce_ms: cfg.debounce_ms,
+        gitignore: true,
+    }
+    let w = try {
+        watch.Watch.open(move wcfg)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail Error { message: "failed to open filesystem watcher: $kind ($path)" }
+        }
+    }
+    defer watch.Watch.close(move w)
+
+    if w.attach(cfg.root) is .None {
+        fail Error { message: "failed to attach watcher to '${cfg.root}'" }
+    }
+
+    let latest = run_once_and_save(cfg, [])?
+    try {
+        std.sys.Stdio.write_out(format_snapshot_text(latest))?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "stdout write failed: $kind ($path)" }
+    }
+
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let cycles: u64 = 0u64
+
+    while cfg.max_cycles == 0u64 || cycles < cfg.max_cycles {
+        batch.clear()
+        overflows.clear()
+        let n = try {
+            w.next_batch(mut batch, 500u64)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                fail Error { message: "watcher error: $kind ($path)" }
+            }
+        }
+        let over_n = w.take_overflow(mut overflows)
+        if n == 0u64 && over_n == 0u64 {
+            continue
+        }
+
+        let changed: Vec<str> = []
+        let seen = Set.new<str>()
+        for ev in batch {
+            if should_ignore_changed_path(ev.path, cfg.snapshot_path) {
+                continue
+            }
+            if !seen.contains(ev.path) {
+                let _ = seen.insert(ev.path.clone())
+                changed.push(ev.path.clone())
+            }
+        }
+        if changed.is_empty() && over_n == 0u64 {
+            continue
+        }
+
+        cycles += 1u64
+        latest = run_once_and_save(cfg, changed.view_of())?
+        try {
+            std.sys.Stdio.write_out(format_snapshot_text(latest))?
+        } catch {
+            std.sys.IoError { kind, path } => fail Error { message: "stdout write failed: $kind ($path)" }
+        }
+    }
+
+    latest
+}
+
+/// Render a `Snapshot` as compact, agent-friendly plain text.
+pub fn format_snapshot_text(s: Snapshot) -> str {
+    let b = std.bytes.Bytes.new()
+    let status = if s.ok { "OK" } else { "FAIL" }
+    let to_note = if s.timed_out { " (TIMED OUT)" } else { "" }
+    b.push_str(
+        "watch #${s.run_number} $status$to_note [exit ${s.exit_code}, ${s.elapsed_ms}ms] cmd='${s.cmd}'\n",
+    )
+    if !s.changed_files.is_empty() {
+        let joined = std.text.join(s.changed_files, ", ")
+        b.push_str("changed: $joined\n")
+    }
+    b.push_str(bloodywork.compress.format_text(s.verdict))
+    b.into_str_lossy()
+}
+
+/// Encode a `Snapshot` as compact JSON.
+pub fn format_snapshot_json(s: Snapshot) -> str {
+    std.json.encode<Snapshot>(s)
 }

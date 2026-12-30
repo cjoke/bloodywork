@@ -85,6 +85,16 @@ priv struct MemoryDeleteArgs {
     db_path: Option<str> = .None
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WatchDiagnosticsArgs {
+    root: Option<str> = .None
+    cmd: Option<str> = .None
+    snapshot_path: Option<str> = .None
+    run: Option<bool> = .None
+    timeout_ms: Option<u64> = .None
+}
+
 @derive(Eq, Show, std.Json)
 pub struct MemoryListPayload {
     pub db_path: str
@@ -144,7 +154,7 @@ pub fn build_status_report() -> StatusReport {
             },
             ModuleInfo {
                 name: "bloodywork.watch",
-                status: "scaffold",
+                status: "ready",
                 caps: ["Clock", "Env", "Fs", "Process", "Scheduler"],
             },
         ],
@@ -255,6 +265,15 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         move memory_delete_schema,
     ).with_annotations(write_annotations("Delete Project Memory", true))
 
+    let watch_diag_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"root":{"type":"string","description":"Workspace root directory (default '.')"},"cmd":{"type":"string","description":"Check/test command when running on demand (default 'blood check')"},"snapshot_path":{"type":"string","description":"Cached diagnostics snapshot JSON path (default '.bloodywork/watch.json')"},"run":{"type":"boolean","description":"Force running the command now instead of returning cached snapshot (default false; auto-runs if cache is missing)"},"timeout_ms":{"type":"integer","minimum":100,"description":"Command timeout in milliseconds (default 30000)"}}}"#,
+    )?
+    let watch_diag_tool = mcp.Tool.new(
+        "watch_diagnostics",
+        "Return the latest compressed workspace diagnostics snapshot from a live bloodywork watch cache, or run the configured check command on demand.",
+        move watch_diag_schema,
+    ).with_annotations(read_only_annotations("Workspace Watch Diagnostics"))
+
     let status_tool = mcp.Tool.new(
         "bloodywork_status",
         "Report available bloodywork modules, readiness status, and least-privilege capabilities.",
@@ -272,6 +291,7 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             move memory_search_tool,
             move memory_list_tool,
             move memory_delete_tool,
+            move watch_diag_tool,
             move status_tool,
         ],
     )?
@@ -495,6 +515,38 @@ priv fn handle_memory_delete_tool(
     }
 }
 
+priv fn handle_watch_diagnostics_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match try call.decode<WatchDiagnosticsArgs>() {
+        .Ok(args) => {
+            let defaults = bloodywork.watch.Config {}
+            let cfg = bloodywork.watch.Config {
+                root: args.root ?? defaults.root,
+                cmd: args.cmd ?? defaults.cmd,
+                snapshot_path: args.snapshot_path ?? defaults.snapshot_path,
+                timeout_ms: args.timeout_ms ?? defaults.timeout_ms,
+            }
+            let force_run = args.run ?? false
+            try {
+                let snap = if force_run {
+                    bloodywork.watch.run_once_and_save(cfg, [])?
+                } else {
+                    match bloodywork.watch.load_snapshot(cfg.snapshot_path)? {
+                        .Some(cached) => cached
+                        .None => bloodywork.watch.run_once_and_save(cfg, [])?
+                    }
+                }
+                mcp.Tool.Result.structured<bloodywork.watch.Snapshot>(snap)?
+            } catch {
+                bloodywork.watch.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
 priv fn handle_status_tool() -> mcp.Tool.Result {
     let report = build_status_report()
     try {
@@ -517,7 +569,7 @@ pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
 pub fn handle_mcp_event(
     mut session: mcp.Session,
     move event: mcp.Event,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     match move event {
         .CallTool(call) => {
             let id = call.id
@@ -532,6 +584,7 @@ pub fn handle_mcp_event(
                 "memory_search" => handle_memory_search_tool(call)
                 "memory_list" => handle_memory_list_tool(call)
                 "memory_delete" => handle_memory_delete_tool(call)
+                "watch_diagnostics" => handle_watch_diagnostics_tool(call)
                 "bloodywork_status" => handle_status_tool()
                 _ => mcp.Tool.Result.error("unknown tool: $name")
             }
@@ -542,7 +595,7 @@ pub fn handle_mcp_event(
 }
 
 /// Serve bloodywork MCP tools over newline-delimited JSON-RPC on stdio.
-pub fn serve_mcp() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn serve_mcp() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     try {
         let session = new_mcp_session()?
         let runner = mcp.stdio.Runner.new()

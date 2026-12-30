@@ -119,6 +119,25 @@ pub enum Command {
         @cli.Command(help: "Emit compact JSON instead of text")
         json: bool
     }
+    @cli.Command(help: "Watch workspace files and cache compressed check/test diagnostics")
+    Watch {
+        @cli.Command(positional: true, help: "Workspace root directory (default '.')")
+        path: Option<str>
+        @cli.Command(short: "c", long: "cmd", help: "Check/test command to run on changes", default: "blood check")
+        cmd: str
+        @cli.Command(short: "o", long: "out", help: "Diagnostics cache JSON path", default: ".bloodywork/watch.json")
+        out: str
+        @cli.Command(long: "debounce", help: "Debounce window in ms", default: "150")
+        debounce_ms: u64
+        @cli.Command(long: "timeout", help: "Command timeout in ms", default: "30000")
+        timeout_ms: u64
+        @cli.Command(long: "once", help: "Run the command once, update cache, and exit")
+        once: bool
+        @cli.Command(long: "max-cycles", help: "Stop after N change batches (0 = run indefinitely)", default: "0")
+        max_cycles: u64
+        @cli.Command(help: "Emit compact JSON instead of text (with --once)")
+        json: bool
+    }
     @cli.Command(help: "Run the newline-delimited JSON-RPC MCP server over stdio")
     Mcp
     @cli.Command(help: "Show workspace modules and least-privilege capability status")
@@ -350,6 +369,44 @@ pub fn run_forget(
     if deleted { 0 } else { 1 }
 }
 
+pub fn run_watch_once(
+    cfg: bloodywork.watch.Config,
+    as_json: bool,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let snap = try {
+        bloodywork.watch.run_once_and_save(cfg, [])?
+    } catch {
+        bloodywork.watch.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork watch: $message")
+            return 1
+        }
+    }
+    let out = if as_json {
+        let j = bloodywork.watch.format_snapshot_json(snap)
+        "$j\n"
+    } else {
+        bloodywork.watch.format_snapshot_text(snap)
+    }
+    if write_stdout("watch", out) != 0 {
+        return 1
+    }
+    if snap.ok { 0 } else { 1 }
+}
+
+pub fn run_watch_live(
+    cfg: bloodywork.watch.Config,
+) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let snap = bloodywork.watch.watch_loop(cfg)?
+        if snap.ok { 0 } else { 1 }
+    } catch {
+        bloodywork.watch.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork watch: $message")
+            1
+        }
+    }
+}
+
 pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
     let report = build_status_report()
     let out = if as_json {
@@ -373,7 +430,7 @@ pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
 
 pub fn dispatch(
     cmd: Command,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     match cmd {
         .Compress { file, json, no_warnings, max_groups, tail_lines } => {
             let opts = bloodywork.compress.Options {
@@ -433,11 +490,32 @@ pub fn dispatch(
             run_recall(db, opts, json)
         }
         .Forget { id, db, json } => run_forget(db, id, json)
+        .Watch { path, cmd: check_cmd, out, debounce_ms, timeout_ms, once, max_cycles, json } => {
+            let root = match path {
+                .Some(p) => p.clone()
+                .None => "."
+            }
+            let cfg = bloodywork.watch.Config {
+                root,
+                cmd: check_cmd.clone(),
+                snapshot_path: out.clone(),
+                debounce_ms,
+                timeout_ms,
+                max_cycles,
+            }
+            if once {
+                run_watch_once(cfg, json)
+            } else {
+                run_watch_live(cfg)
+            }
+        }
         .Mcp => serve_mcp()
         .Status { json } => run_status(json)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    cli.run_as<Command>("bloodywork", "0.1.0") { cmd => dispatch(cmd) }
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    provide { std.os.Libc } {
+        cli.run_as<Command>("bloodywork", "0.1.0") { cmd => dispatch(cmd) }
+    }
 }

@@ -51,6 +51,9 @@ test "cli parses compress, map, show, refs, status, and mcp subcommands" {
     let c_fgt = cli.parse<Command>(["forget", "42"])?
     assert c_fgt is .Forget { id: 42, json: false, .. }
 
+    let c_w = cli.parse<Command>(["watch", ".", "-c", "blood check", "--once", "--json"])?
+    assert c_w is .Watch { path: .Some("."), cmd: "blood check", once: true, json: true, .. }
+
     let c5 = cli.parse<Command>(["mcp"])?
     assert c5 is .Mcp
 
@@ -84,7 +87,14 @@ test "run_compress reads from MemFs and emits JSON verdict" {
 }
 
 test "serve_mcp handles compress, status, and codemap tools end-to-end" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Env.Empty,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        std.sys.Stdio.Capture,
+    } {
         std.sys.Fs.make_dir_all("ws/src")?
         std.sys.write_text(
             "ws/src/calc.py",
@@ -98,10 +108,11 @@ test "serve_mcp handles compress, status, and codemap tools end-to-end" {
         let map_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codemap_map","arguments":{"root":"ws"}}}"#
         let show_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codemap_show","arguments":{"root":"ws","query":"double"}}}"#
         let refs_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codemap_refs","arguments":{"root":"ws","symbol":"double"}}}"#
-        let status_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bloodywork_status","arguments":{}}}"#
+        let watch_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"watch_diagnostics","arguments":{"root":"ws","cmd":"blood check","snapshot_path":"ws/.bloodywork/watch.json","run":true}}}"#
+        let status_req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bloodywork_status","arguments":{}}}"#
 
         std.sys.Stdio.Capture.feed_text(
-            "$init_req\n$ready_note\n$list_req\n$compress_req\n$map_req\n$show_req\n$refs_req\n$status_req\n",
+            "$init_req\n$ready_note\n$list_req\n$compress_req\n$map_req\n$show_req\n$refs_req\n$watch_req\n$status_req\n",
         )
 
         let code = serve_mcp()
@@ -110,7 +121,7 @@ test "serve_mcp handles compress, status, and codemap tools end-to-end" {
 
         let out = std.sys.Stdio.Capture.stdout_text()?
         let lines = out.lines()
-        assert lines.len() == 7
+        assert lines.len() == 8
         assert lines[1].contains("compress_output")
         assert lines[1].contains("codemap_map")
         assert lines[1].contains("codemap_show")
@@ -120,10 +131,12 @@ test "serve_mcp handles compress, status, and codemap tools end-to-end" {
         assert lines[1].contains("memory_search")
         assert lines[1].contains("memory_list")
         assert lines[1].contains("memory_delete")
+        assert lines[1].contains("watch_diagnostics")
         assert lines[2].contains(r#""error_count":2"#)
         assert lines[3].contains(r#""total_symbols":2"#)
         assert lines[4].contains("return n * 2")
         assert lines[5].contains(r#""total_hits":2"#)
-        assert lines[6].contains(r#""bloodywork.codemap""#)
+        assert lines[6].contains(r#""run_number":1"#)
+        assert lines[7].contains(r#""bloodywork.watch""#)
     }
 }

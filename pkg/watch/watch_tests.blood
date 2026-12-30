@@ -1,0 +1,49 @@
+namespace bloodywork.watch
+
+test "run_once_and_save persists snapshot to MemFs and increments run_number" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = Config {
+            root: ".",
+            cmd: "blood check",
+            snapshot_path: ".bloodywork/watch.json",
+        }
+        assert load_snapshot(cfg.snapshot_path)? is .None
+
+        let s1 = run_once_and_save(cfg, ["app/main.blood"])?
+        assert s1.ok
+        assert s1.run_number == 1u64
+        assert s1.exit_code == 0i64
+        assert s1.changed_files.len() == 1
+        assert s1.changed_files[0] == "app/main.blood"
+
+        let loaded = load_snapshot(cfg.snapshot_path)?
+        assert loaded is .Some(snap) && snap == s1
+
+        let s2 = run_once_and_save(cfg, [])?
+        assert s2.run_number == 2u64
+    }
+}
+
+test "Snapshot round-trips through JSON and formats readable text" {
+    let v = bloodywork.compress.compress("src/main.blood:8:1: error: mismatch\n")
+    let snap = Snapshot {
+        root: "/repo",
+        cmd: "blood check",
+        run_number: 3u64,
+        updated_at: 1700000000i64,
+        elapsed_ms: 42u64,
+        exit_code: 1i64,
+        timed_out: false,
+        ok: false,
+        changed_files: ["src/main.blood"],
+        verdict: v,
+    }
+    let encoded = format_snapshot_json(snap)
+    let decoded = std.json.decode<Snapshot>(encoded)?
+    assert decoded == snap
+
+    let text = format_snapshot_text(snap)
+    assert text.contains("watch #3 FAIL [exit 1, 42ms]")
+    assert text.contains("src/main.blood")
+    assert text.contains("mismatch")
+}
