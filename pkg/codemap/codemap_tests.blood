@@ -23,6 +23,22 @@ test "extract_symbols parses Blood structs, functions, services, and tests" {
     assert syms[3].name == "works" && syms[3].kind == .Test && syms[3].start_line == 14 && syms[3].end_line == 16
 }
 
+test "extract_symbols handles multi-line function parameter lists with default struct literals" {
+    let src = "pub fn analyze(\n"
+    src.push("    path: str,\n")
+    src.push("    opts: Options = Options {},\n")
+    src.push(") -> Report needs { std.sys.Fs } fails { Error } {\n")
+    src.push("    let x = 1\n")
+    src.push("    x\n")
+    src.push("}\n")
+
+    let syms = extract_symbols("impact.blood", src)
+    assert syms.len() == 1
+    assert syms[0].name == "analyze"
+    assert syms[0].start_line == 1
+    assert syms[0].end_line == 7
+}
+
 test "extract_symbols handles multi-line function parameter lists" {
     let src = "pub fn many_params(\n"
     src.push("    a: u64,\n")
@@ -96,7 +112,7 @@ test "map_symbols, show_symbol, and find_references work over MemFs" {
         std.sys.Fs.make_dir_all("repo/src")?
         std.sys.write_text(
             "repo/src/math.blood",
-            "namespace math\n\npub fn add_one(x: u64) -> u64 {\n    x + 1\n}\n",
+            "namespace math\n\npub fn add_one(x: u64) -> u64 {\n    x + 1\n}\n\npriv fn hidden() -> u64 {\n    0\n}\n",
         )?
         std.sys.write_text(
             "repo/src/main.blood",
@@ -106,7 +122,10 @@ test "map_symbols, show_symbol, and find_references work over MemFs" {
 
         let mapped = map_symbols("repo")
         assert mapped.files_scanned == 2
-        assert mapped.total_symbols == 2
+        assert mapped.total_symbols == 3
+
+        let pub_only = map_symbols("repo", MapOptions { public_only: true })
+        assert pub_only.total_symbols == 2
 
         let filtered = map_symbols("repo", MapOptions { query: .Some("add"), kind: .Some("fn") })
         assert filtered.total_symbols == 1

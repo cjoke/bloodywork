@@ -10,11 +10,12 @@ test "cli parses compress, map, show, refs, status, and mcp subcommands" {
         tail_lines: 5,
     }
 
-    let c2 = cli.parse<Command>(["map", "src", "-q", "parse", "-k", "fn", "--json"])?
+    let c2 = cli.parse<Command>(["map", "src", "-q", "parse", "-k", "fn", "--public", "--json"])?
     assert c2 is .Map {
         path: .Some("src"),
         query: .Some("parse"),
         kind: .Some("fn"),
+        public_only: true,
         json: true,
         ..
     }
