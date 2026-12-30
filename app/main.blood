@@ -30,6 +30,8 @@ pub enum Command {
         query: Option<str>
         @cli.Command(short: "k", long: "kind", help: "Filter by kind (fn, struct, enum, class, ...)")
         kind: Option<str>
+        @cli.Command(short: "p", long: "public", help: "Only show public/exported symbols")
+        public_only: bool
         @cli.Command(long: "max-files", help: "Maximum files to scan", default: "100")
         max_files: u64
         @cli.Command(long: "max-symbols", help: "Maximum symbols to return", default: "200")
@@ -440,10 +442,11 @@ pub fn dispatch(
             }
             run_compress(file, json, opts)
         }
-        .Map { path, query, kind, max_files, max_symbols, json } => {
+        .Map { path, query, kind, public_only, max_files, max_symbols, json } => {
             let opts = bloodywork.codemap.MapOptions {
                 query: query.clone(),
                 kind: kind.clone(),
+                public_only,
                 max_files,
                 max_symbols,
             }
