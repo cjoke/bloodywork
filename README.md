@@ -1,25 +1,75 @@
 # bloodywork
 
-Fast, least-privilege native CLI and MCP server suite written in [Blood](https://blood-lang.org) to make AI coding agents faster and more token-efficient.
+Fast, least-privilege native CLI and MCP server suite written in [Blood](https://blood-lang.org) (`v0.0.28`) to make AI coding agents faster, sharper, and more token-efficient.
 
-## Architecture
+One **7.4 MB** standalone binary — zero Python, zero Node, zero `libgit2`, zero `libsqlite`, zero shell-outs for Git or SQLite.
 
-Each capability lives in its own workspace package with explicit least-privilege `caps`:
+## Capabilities & Least-Privilege Architecture
+
+Each capability lives in its own Blood workspace package with minimal explicit `caps`; concrete host `provide { ... }` layers are wired only in `app/` and `test` blocks:
 
 | Package | Purpose | Capabilities (`caps`) |
 |---|---|---|
-| `bloodywork.compress` | Strip ANSI noise, deduplicate/group build & test errors, emit compact verdicts | `[]` (pure) |
-| `bloodywork.codemap` | Multi-language symbol mapper, slicer, and reference lookup (`walk` + `fuzzy`) | `[.Env, .Fs, .Random]` |
-| `bloodywork.impact` | Symbol-level Git diff and affected-caller analyzer (`git` + `diff` + `codemap`) | `[.Env, .Fs, .Random]` |
-| `bloodywork.memory` | Local SQLite project knowledge & decision index (`sql` + `fuzzy`, storage-agnostic over `sql.Db`) | `[.Clock]` |
-| `bloodywork.watch` | Live background workspace watcher & compressed diagnostics cache (`watch` + `std.sys.Process` + `compress`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
-| `bloodywork` (`app/`) | Unified CLI and `mcp.stdio` server wiring the 5 packages | union of member caps + `.Stdio` |
+| `bloodywork.compress` | Strip ANSI escapes, collapse `\r` spinners, deduplicate/group build & test errors into compact verdicts | `[]` (pure) |
+| `bloodywork.codemap` | Multi-language symbol mapper, exact line-range slicer, and whole-word reference finder (`walk` + `fuzzy`) | `[.Env, .Fs, .Random]` |
+| `bloodywork.impact` | Pure-Blood Git symbol-level diff (`Added`, `Removed`, `SignatureChanged`, `BodyChanged`) and affected-caller lookup (`git` + `diff` + `codemap`) | `[.Env, .Fs, .Random]` |
+| `bloodywork.memory` | Storage-agnostic SQLite project knowledge & fuzzy-ranked session memory index (`sql` + `fuzzy`; SQLite wired in `app/`) | `[.Clock]` |
+| `bloodywork.watch` | Pure-Blood recursive `.gitignore`-aware workspace watcher and compressed diagnostics cache (`watch` + `std.sys.Process` + `compress`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
+| `bloodywork` (`app/`) | Unified CLI (`cli.Command`) and dual-era MCP stdio server (`mcp` + `mcp.stdio`, 11 tools) | union of member caps + `.Stdio` |
 
-## Commands
+## Build & Install
 
 ```sh
-blood check
-blood lint
-blood test
-blood run
+blood check && blood lint && blood test
+blood build --release bloodywork.main -o ~/.local/bin/bloodywork
 ```
+
+## CLI Usage
+
+```sh
+bloodywork status [--json]
+bloodywork compress [LOG_FILE] [--no-warnings] [--max-groups N] [--tail N] [--json]
+bloodywork map [PATH] [-q QUERY] [-k KIND] [--max-files N] [--max-symbols N] [--json]
+bloodywork show SYMBOL [PATH] [-n LIMIT] [--json]
+bloodywork refs SYMBOL [PATH] [-n LIMIT] [--json]
+bloodywork impact [worktree|staged|unstaged|head|REV|A..B] [PATH] [--no-callers] [--all-callers] [--json]
+bloodywork remember TITLE BODY [-p PROJECT] [-k KIND] [-t TAGS] [--db PATH] [--json]
+bloodywork recall [QUERY] [-p PROJECT] [-k KIND] [-t TAG] [-n LIMIT] [--db PATH] [--json]
+bloodywork forget ID [--db PATH] [--json]
+bloodywork watch [PATH] [-c CMD] [-o SNAPSHOT] [--debounce MS] [--timeout MS] [--once] [--json]
+bloodywork mcp
+```
+
+## MCP Server (`bloodywork mcp`)
+
+Add to `~/.gemini/config/mcp_config.json` (or any MCP stdio client):
+
+```json
+{
+  "mcpServers": {
+    "bloodywork": {
+      "command": "/home/cjoke/.local/bin/bloodywork",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools (all returning compact `structuredContent` + JSON text fallback):
+- `compress_output`
+- `codemap_map`, `codemap_show`, `codemap_refs`
+- `git_impact`
+- `memory_save`, `memory_search`, `memory_list`, `memory_delete`
+- `watch_diagnostics`
+- `bloodywork_status`
+
+## Measured Footprint
+
+Measured with `blood 0.0.28` release build (`7.4 MB` binary) on Ubuntu 26.04 Linux x86-64 (Intel Core i7-4600U):
+
+| Workload | Elapsed | Peak RSS |
+|---|---|---|
+| `bloodywork status` | `< 10 ms` | `4.1 MB` |
+| `bloodywork map .` | `< 10 ms` | `5.1 MB` |
+| `bloodywork impact head --no-callers` | `< 10 ms` | `6.2 MB` |
+| Full 8-request `bloodywork mcp` session (all 5 pillars + live `blood check`) | `60 ms` | `35.1 MB` |
