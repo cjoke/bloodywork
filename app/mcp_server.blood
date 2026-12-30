@@ -17,6 +17,7 @@ priv struct CodemapMapArgs {
     root: Option<str> = .None
     query: Option<str> = .None
     kind: Option<str> = .None
+    public_only: Option<bool> = .None
     max_files: Option<u64> = .None
     max_symbols: Option<u64> = .None
 }
@@ -194,7 +195,7 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     ).with_annotations(read_only_annotations("Compress Build/Test Output"))
 
     let map_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"root":{"type":"string","description":"File or directory path to map (default '.')"},"query":{"type":"string","description":"Optional fuzzy filter against symbol names and signatures"},"kind":{"type":"string","description":"Optional kind filter (fn, struct, enum, trait, impl, service, layer, class, interface, type, const, test, section)"},"max_files":{"type":"integer","minimum":1,"description":"Maximum files to scan (default 100)"},"max_symbols":{"type":"integer","minimum":1,"description":"Maximum symbols to return (default 200)"}}}"#,
+        r#"{"type":"object","properties":{"root":{"type":"string","description":"File or directory path to map (default '.')"},"query":{"type":"string","description":"Optional fuzzy filter against symbol names and signatures"},"kind":{"type":"string","description":"Optional kind filter (fn, struct, enum, trait, impl, service, layer, class, interface, type, const, test, section)"},"public_only":{"type":"boolean","description":"Only return public/exported symbols, skipping priv helpers and tests (default false)"},"max_files":{"type":"integer","minimum":1,"description":"Maximum files to scan (default 100)"},"max_symbols":{"type":"integer","minimum":1,"description":"Maximum symbols to return (default 200)"}}}"#,
     )?
     let map_tool = mcp.Tool.new(
         "codemap_map",
@@ -326,6 +327,7 @@ priv fn handle_codemap_map_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { 
             let opts = bloodywork.codemap.MapOptions {
                 query: args.query,
                 kind: args.kind,
+                public_only: args.public_only ?? defaults.public_only,
                 max_files: args.max_files ?? defaults.max_files,
                 max_symbols: args.max_symbols ?? defaults.max_symbols,
             }

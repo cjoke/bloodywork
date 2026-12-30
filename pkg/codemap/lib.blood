@@ -10,6 +10,7 @@ pub struct MapOptions {
     pub query: Option<str> = .None
     @std.Json(omit_empty: true)
     pub kind: Option<str> = .None
+    pub public_only: bool = false
     pub max_files: u64 = 100
     pub max_symbols: u64 = 200
 }
@@ -107,6 +108,9 @@ pub fn map_symbols(root: str, opts: MapOptions = MapOptions {}) -> MapResult nee
         let extracted = extract_symbols(path, src)
         let kept: Vec<Symbol> = []
         for sym in extracted {
+            if opts.public_only && !sym.is_public {
+                continue
+            }
             if kind_filter is .Some(kf) {
                 if !kf.is_empty() && kind_name(sym.kind) != kf {
                     continue

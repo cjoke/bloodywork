@@ -180,10 +180,15 @@ priv fn strip_prefix_word(s: str, prefix: str) -> Option<str> {
     }
 }
 
-/// Net `{` minus `}` count on one line, ignoring strings and `//` comments.
-priv fn brace_delta(line: str) -> (i64, bool) {
-    let delta: i64 = 0
-    let saw_open = false
+/// Scan one line for `{` / `}` while skipping string literals, `//` comments, and any
+/// braces nested inside `(...)` before the block body opens (such as `opts: Options = Options {}`).
+priv fn scan_brace_line(
+    line: str,
+    mut depth: i64,
+    mut paren_depth: i64,
+    mut opened: bool,
+) {
+    let was_opened = opened
     let in_str: u8 = 0
     let i: u64 = 0
     let n = line.len()
@@ -208,28 +213,47 @@ priv fn brace_delta(line: str) -> (i64, bool) {
             i += 1
             continue
         }
+        if !opened {
+            if c == '(' {
+                paren_depth += 1
+                i += 1
+                continue
+            } else if c == ')' {
+                if paren_depth > 0 {
+                    paren_depth -= 1
+                }
+                i += 1
+                continue
+            } else if paren_depth > 0 {
+                i += 1
+                continue
+            }
+        }
         if c == '{' {
-            delta += 1
-            saw_open = true
+            depth += 1
+            opened = true
         } else if c == '}' {
-            delta -= 1
+            depth -= 1
         }
         i += 1
     }
-    (delta, saw_open)
+    // Standalone `needs { ... }` / `fails { ... }` / `where { ... }` clause line before body `{`.
+    if !was_opened && opened && depth == 0 {
+        let trimmed = line.trim()
+        if trimmed.starts_with("needs ") || trimmed.starts_with("fails ") || trimmed.starts_with("where ") {
+            opened = false
+        }
+    }
 }
 
 /// Find the 1-based closing line of a brace-delimited block starting at 0-based `start_idx`.
 priv fn find_brace_end(lines: [str], start_idx: u64) -> u64 {
     let depth: i64 = 0
+    let paren_depth: i64 = 0
     let opened = false
     let i = start_idx
     while i < lines.len() {
-        let (d, saw_open) = brace_delta(lines[i])
-        if saw_open {
-            opened = true
-        }
-        depth += d
+        scan_brace_line(lines[i], mut depth, mut paren_depth, mut opened)
         if opened && depth <= 0 {
             return i + 1
         }
@@ -237,7 +261,7 @@ priv fn find_brace_end(lines: [str], start_idx: u64) -> u64 {
         if !opened && i > start_idx + 25 {
             return start_idx + 1
         }
-        if !opened && lines[i].trim().ends_with(";") {
+        if !opened && paren_depth == 0 && lines[i].trim().ends_with(";") {
             return i + 1
         }
         if !opened && i == start_idx && lines[i].contains(" = ") && !lines[i].contains("(") {
