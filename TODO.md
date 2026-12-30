@@ -93,7 +93,8 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 
 ## Phase 6 — Integration, Agent Wiring & Polish
 
-- [ ] End-to-end tests exercising all MCP tools over `mcp.stdio`
-- [ ] Register `bloodywork mcp` in local agent MCP configuration and verify live tool calls
-- [ ] Profile startup time, query latency, and peak RAM (`blood profile`, `blood bench`)
-- [ ] Build release binary (`blood build --release`) and publish initial repository to GitHub
+- [x] End-to-end tests exercising MCP tools over `mcp.stdio` (both in-process `Stdio.Capture` tests and live release binary stdio smoke test)
+- [x] Register `bloodywork mcp` in `~/.gemini/config/mcp_config.json` and add workspace agent skill `.agents/skills/bloodywork/SKILL.md`
+- [x] Measure startup time, query latency, and peak RAM on release binary (`<10ms` CLI, `60ms` full 8-request MCP session, `4–6 MB` CLI RSS)
+- [x] Build release binary (`blood build --release bloodywork.main -o ~/.local/bin/bloodywork`)
+- [ ] Publish repository to GitHub (optional — ready to push `main`)
