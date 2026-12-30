@@ -59,6 +59,23 @@ pub enum Command {
         @cli.Command(help: "Emit compact JSON instead of text")
         json: bool
     }
+    @cli.Command(help: "Analyze symbol-level Git diff and affected external callers")
+    Impact {
+        @cli.Command(positional: true, help: "Scope: worktree (default), staged, unstaged, head, <rev>, or base..tip")
+        scope: Option<str>
+        @cli.Command(positional: true, help: "Repository path (default '.')")
+        path: Option<str>
+        @cli.Command(long: "no-callers", help: "Skip external caller lookup")
+        no_callers: bool
+        @cli.Command(long: "all-callers", help: "Also look up callers for body-only public changes")
+        all_callers: bool
+        @cli.Command(long: "max-files", help: "Maximum changed files to inspect", default: "50")
+        max_files: u64
+        @cli.Command(long: "max-callers", help: "Maximum external callers to return", default: "50")
+        max_callers: u64
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
     @cli.Command(help: "Run the newline-delimited JSON-RPC MCP server over stdio")
     Mcp
     @cli.Command(help: "Show workspace modules and least-privilege capability status")
@@ -174,6 +191,29 @@ pub fn run_refs(
     write_stdout("refs", out)
 }
 
+pub fn run_impact(
+    path: Option<str>,
+    opts: bloodywork.impact.Options,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = path ?? "."
+    let report = try {
+        bloodywork.impact.analyze_impact(root, opts)?
+    } catch {
+        bloodywork.impact.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork impact: $message")
+            return 1
+        }
+    }
+    let out = if as_json {
+        let j = bloodywork.impact.format_json(report)
+        "$j\n"
+    } else {
+        bloodywork.impact.format_text(report)
+    }
+    write_stdout("impact", out)
+}
+
 pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
     let report = build_status_report()
     let out = if as_json {
@@ -216,6 +256,20 @@ pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         .Show { query, path, limit, json } => run_show(query, path, limit, json)
         .Refs { symbol, path, limit, json } => run_refs(symbol, path, limit, json)
+        .Impact { scope, path, no_callers, all_callers, max_files, max_callers, json } => {
+            let eff_scope = match scope {
+                .Some(s) => s.clone()
+                .None => "worktree"
+            }
+            let opts = bloodywork.impact.Options {
+                scope: eff_scope,
+                include_callers: !no_callers,
+                callers_for_body_changes: all_callers,
+                max_files,
+                max_callers,
+            }
+            run_impact(path, opts, json)
+        }
         .Mcp => serve_mcp()
         .Status { json } => run_status(json)
     }

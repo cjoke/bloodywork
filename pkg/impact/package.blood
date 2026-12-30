@@ -2,5 +2,9 @@
 Package {
     name: "bloodywork.impact"
     version: "0.1.0"
-    caps: [.Env, .Fs]
+    caps: [.Env, .Fs, .Random]
+    deps: [
+        Dep { name: "bloodywork.codemap", caps: [.Env, .Fs, .Random], allow_ffi: true }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+    ]
 }

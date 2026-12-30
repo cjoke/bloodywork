@@ -1,9 +1,642 @@
+/// Symbol-level Git diff and affected-caller impact analyzer.
+///
+/// Reads local Git objects, index, and worktree directly via `pkg/git` (zero shell-outs),
+/// maps diff hunks onto enclosing symbols via `bloodywork.codemap`, and locates external callers.
 namespace bloodywork.impact
 
-pub fn greet() -> str {
-    "hello from bloodywork.impact\n"
+/// Error raised when repository inspection fails.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
 }
 
-test "greets" {
-    assert greet() == "hello from bloodywork.impact\n"
+/// File-level delta status.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FileStatus {
+    Added
+    Modified
+    Deleted
+    TypeChanged
+}
+
+/// Classification of how a symbol changed between two snapshots.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChangeKind {
+    Added
+    Removed
+    SignatureChanged
+    BodyChanged
+}
+
+/// One symbol affected by a file diff.
+@derive(Eq, Show, std.Json)
+pub struct SymbolChange {
+    pub name: str
+    pub kind: str
+    pub change: ChangeKind
+    pub is_public: bool
+    @std.Json(omit_empty: true)
+    pub old_signature: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub new_signature: Option<str> = .None
+    pub start_line: u64
+    pub end_line: u64
+}
+
+/// Diff and symbol-change summary for one file.
+@derive(Eq, Show, std.Json)
+pub struct FileImpact {
+    pub path: str
+    pub status: FileStatus
+    pub is_binary: bool
+    pub lines_added: u64
+    pub lines_deleted: u64
+    pub symbols: Vec<SymbolChange>
+}
+
+/// External reference site potentially impacted by a changed symbol.
+@derive(Eq, Show, std.Json)
+pub struct CallerImpact {
+    pub symbol: str
+    pub source_file: str
+    pub caller_file: str
+    pub line: u64
+    pub snippet: str
+}
+
+/// Options controlling `analyze_impact`.
+@derive(Eq, Show, std.Json)
+pub struct Options {
+    /// Diff scope: `"worktree"` (staged + unstaged vs HEAD), `"staged"`, `"unstaged"`,
+    /// `"head"` (`HEAD~1..HEAD`), a single rev (`"HEAD"` / SHA), or `"base..tip"`.
+    pub scope: str = "worktree"
+    pub include_callers: bool = true
+    pub callers_for_body_changes: bool = false
+    pub max_files: u64 = 50
+    pub max_callers: u64 = 50
+}
+
+/// Full symbol-level impact report for a repository diff.
+@derive(Eq, Show, std.Json)
+pub struct ImpactReport {
+    pub repo_root: str
+    pub scope: str
+    pub files_changed: u64
+    pub symbols_changed: u64
+    pub breaking_candidates: u64
+    pub files: Vec<FileImpact>
+    pub affected_callers: Vec<CallerImpact>
+}
+
+priv fn map_delta_kind(k: git.diff.DeltaKind) -> FileStatus {
+    match k {
+        .Added => .Added
+        .Deleted => .Deleted
+        .Modified => .Modified
+        .TypeChanged => .TypeChanged
+    }
+}
+
+priv fn ranges_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    a_lo <= b_hi && b_lo <= a_hi
+}
+
+priv fn hunk_overlaps_old(blob_diff: git.diff.BlobDiff, start_line: u64, end_line: u64) -> bool {
+    for h in blob_diff.hunks {
+        if h.a_count > 0 {
+            let lo = h.a_start
+            let hi = h.a_start + h.a_count - 1
+            if ranges_overlap(lo, hi, start_line, end_line) {
+                return true
+            }
+        } else if h.a_start >= start_line && h.a_start <= end_line {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hunk_overlaps_new(blob_diff: git.diff.BlobDiff, start_line: u64, end_line: u64) -> bool {
+    for h in blob_diff.hunks {
+        if h.b_count > 0 {
+            let lo = h.b_start
+            let hi = h.b_start + h.b_count - 1
+            if ranges_overlap(lo, hi, start_line, end_line) {
+                return true
+            }
+        } else if h.b_start >= start_line && h.b_start <= end_line {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sym_key(sym: bloodywork.codemap.Symbol) -> str {
+    let k = bloodywork.codemap.kind_name(sym.kind)
+    "$k:${sym.name}"
+}
+
+/// Pure symbol-level diff between two text snapshots of one file.
+pub fn analyze_file_change(
+    path: str,
+    status: FileStatus,
+    old_text: str,
+    new_text: str,
+) -> FileImpact {
+    let old_bytes = std.bytes.of_str(old_text)
+    let new_bytes = std.bytes.of_str(new_text)
+    let blob_diff = git.diff.diff_blobs(old_bytes, new_bytes, 0)
+    if blob_diff.is_binary {
+        return FileImpact {
+            path: path.clone(),
+            status,
+            is_binary: true,
+            lines_added: 0,
+            lines_deleted: 0,
+            symbols: [],
+        }
+    }
+
+    let old_syms = if old_text.is_empty() {
+        []
+    } else {
+        bloodywork.codemap.extract_symbols(path, old_text)
+    }
+    let new_syms = if new_text.is_empty() {
+        []
+    } else {
+        bloodywork.codemap.extract_symbols(path, new_text)
+    }
+
+    let old_by_key = Map.new<str, u64>()
+    for i in 0..old_syms.len() {
+        let k = sym_key(old_syms[i])
+        if !old_by_key.contains(k) {
+            old_by_key.insert(move k, i)
+        }
+    }
+    let new_by_key = Map.new<str, u64>()
+    for i in 0..new_syms.len() {
+        let k = sym_key(new_syms[i])
+        if !new_by_key.contains(k) {
+            new_by_key.insert(move k, i)
+        }
+    }
+
+    let changes: Vec<SymbolChange> = []
+
+    // Check added, signature-changed, and body-changed symbols in new snapshot.
+    for ns in new_syms {
+        let k = sym_key(ns)
+        let kind_str = bloodywork.codemap.kind_name(ns.kind)
+        match old_by_key.lookup(k) {
+            .None => {
+                changes.push(SymbolChange {
+                    name: ns.name.clone(),
+                    kind: kind_str,
+                    change: .Added,
+                    is_public: ns.is_public,
+                    old_signature: .None,
+                    new_signature: .Some(ns.signature.clone()),
+                    start_line: ns.start_line,
+                    end_line: ns.end_line,
+                })
+            }
+            .Some(oi) => {
+                let os = old_syms[oi]
+                if os.signature != ns.signature || os.is_public != ns.is_public {
+                    changes.push(SymbolChange {
+                        name: ns.name.clone(),
+                        kind: kind_str,
+                        change: .SignatureChanged,
+                        is_public: ns.is_public || os.is_public,
+                        old_signature: .Some(os.signature.clone()),
+                        new_signature: .Some(ns.signature.clone()),
+                        start_line: ns.start_line,
+                        end_line: ns.end_line,
+                    })
+                } else if hunk_overlaps_old(blob_diff, os.start_line, os.end_line)
+                    || hunk_overlaps_new(blob_diff, ns.start_line, ns.end_line)
+                {
+                    changes.push(SymbolChange {
+                        name: ns.name.clone(),
+                        kind: kind_str,
+                        change: .BodyChanged,
+                        is_public: ns.is_public,
+                        old_signature: .Some(os.signature.clone()),
+                        new_signature: .Some(ns.signature.clone()),
+                        start_line: ns.start_line,
+                        end_line: ns.end_line,
+                    })
+                }
+            }
+        }
+    }
+
+    // Check removed symbols present only in old snapshot.
+    for os in old_syms {
+        let k = sym_key(os)
+        if !new_by_key.contains(k) {
+            changes.push(SymbolChange {
+                name: os.name.clone(),
+                kind: bloodywork.codemap.kind_name(os.kind),
+                change: .Removed,
+                is_public: os.is_public,
+                old_signature: .Some(os.signature.clone()),
+                new_signature: .None,
+                start_line: os.start_line,
+                end_line: os.end_line,
+            })
+        }
+    }
+
+    FileImpact {
+        path: path.clone(),
+        status,
+        is_binary: false,
+        lines_added: blob_diff.stats.added,
+        lines_deleted: blob_diff.stats.deleted,
+        symbols: changes,
+    }
+}
+
+priv fn read_blob_text(
+    mut store: git.object.Store,
+    oid: Option<git.Oid>,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(id) = oid else { return "" }
+    try {
+        let raw = store.read_blob(id)?
+        std.text.from_utf8_lossy(raw.view_of())
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error reading git blob: $kind ($path)" }
+        e => fail Error { message: "failed to read git blob: $e" }
+    }
+}
+
+priv fn read_worktree_text(
+    repo: git.Repo,
+    rel_path: str,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let full = std.path.join(repo.root, rel_path)
+    try {
+        let raw = std.sys.Fs.read(full)?
+        .Some(std.text.from_utf8_lossy(raw.view_of()))
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error reading $rel_path: $kind ($path)" }
+    }
+}
+
+priv fn resolve_tree_opt(
+    repo: git.Repo,
+    mut store: git.object.Store,
+    rev: str,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { Error } {
+    try {
+        let oid = git.rev.rev_parse(repo, mut store, rev)?
+        .Some(store.peel_to_tree(oid)?)
+    } catch {
+        git.Error.RefNotFound | git.Error.ObjectNotFound | git.Error.BadRevSpec => .None
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error resolving $rev: $kind ($path)" }
+        e => fail Error { message: "failed resolving git revision '$rev': $e" }
+    }
+}
+
+priv fn resolve_tree_required(
+    repo: git.Repo,
+    mut store: git.object.Store,
+    rev: str,
+) -> git.Oid needs { std.sys.Fs } fails { Error } {
+    try {
+        let oid = git.rev.rev_parse(repo, mut store, rev)?
+        store.peel_to_tree(oid)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error reading $rev: $kind ($path)" }
+        e => fail Error { message: "unknown git revision '$rev': $e" }
+    }
+}
+
+priv struct FileDeltaPair {
+    path: str
+    status: FileStatus
+    old_text: str
+    new_text: str
+}
+
+priv fn collect_tree_diff_pairs(
+    mut store: git.object.Store,
+    old_tree: Option<git.Oid>,
+    new_tree: Option<git.Oid>,
+    max_files: u64,
+) -> Vec<FileDeltaPair> needs { std.sys.Fs } fails { Error } {
+    let diffs = try {
+        git.diff.diff_trees(mut store, old_tree, new_tree, git.diff.TreeDiffOptions.default())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error diffing trees: $kind ($path)" }
+        e => fail Error { message: "failed to diff git trees: $e" }
+    }
+    let out: Vec<FileDeltaPair> = []
+    let limit = if diffs.len() < max_files { diffs.len() } else { max_files }
+    for i in 0..limit {
+        let fd = diffs[i]
+        out.push(FileDeltaPair {
+            path: fd.path.clone(),
+            status: map_delta_kind(fd.kind),
+            old_text: read_blob_text(mut store, fd.old_oid)?,
+            new_text: read_blob_text(mut store, fd.new_oid)?,
+        })
+    }
+    out
+}
+
+priv fn collect_worktree_pairs(
+    repo: git.Repo,
+    mut store: git.object.Store,
+    scope: str,
+    max_files: u64,
+) -> Vec<FileDeltaPair> needs { std.sys.Fs } fails { Error } {
+    let (_, ix) = try {
+        git.index.open_with(repo.root, git.index.Options.with_oids())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error reading git index: $kind ($path)" }
+        e => fail Error { message: "failed to read git index: $e" }
+    }
+
+    if scope == "staged" {
+        let head_tree = resolve_tree_opt(repo, mut store, "HEAD")?
+        let staged = try {
+            git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())?
+        } catch {
+            std.sys.IoError { kind, path } => fail Error { message: "I/O error diffing staged changes: $kind ($path)" }
+            e => fail Error { message: "failed to diff HEAD to index: $e" }
+        }
+        let out: Vec<FileDeltaPair> = []
+        let limit = if staged.len() < max_files { staged.len() } else { max_files }
+        for i in 0..limit {
+            let fd = staged[i]
+            out.push(FileDeltaPair {
+                path: fd.path.clone(),
+                status: map_delta_kind(fd.kind),
+                old_text: read_blob_text(mut store, fd.old_oid)?,
+                new_text: read_blob_text(mut store, fd.new_oid)?,
+            })
+        }
+        return out
+    }
+
+    if scope == "unstaged" {
+        let unstaged = try {
+            git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+        } catch {
+            std.sys.IoError { kind, path } => fail Error { message: "I/O error diffing worktree: $kind ($path)" }
+            e => fail Error { message: "failed to diff index to worktree: $e" }
+        }
+        let out: Vec<FileDeltaPair> = []
+        let limit = if unstaged.len() < max_files { unstaged.len() } else { max_files }
+        for i in 0..limit {
+            let fd = unstaged[i]
+            let new_text = if fd.kind is .Deleted {
+                ""
+            } else {
+                read_worktree_text(repo, fd.path)? ?? ""
+            }
+            out.push(FileDeltaPair {
+                path: fd.path.clone(),
+                status: map_delta_kind(fd.kind),
+                old_text: read_blob_text(mut store, fd.old_oid)?,
+                new_text,
+            })
+        }
+        return out
+    }
+
+    // Default `"worktree"`: merge staged (HEAD -> index) and unstaged (index -> worktree).
+    let head_tree = resolve_tree_opt(repo, mut store, "HEAD")?
+    let staged = try {
+        git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error diffing staged changes: $kind ($path)" }
+        e => fail Error { message: "failed to diff HEAD to index: $e" }
+    }
+    let unstaged = try {
+        git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error { message: "I/O error diffing worktree: $kind ($path)" }
+        e => fail Error { message: "failed to diff index to worktree: $e" }
+    }
+
+    let seen = Set.new<str>()
+    let out: Vec<FileDeltaPair> = []
+    for fd in staged {
+        if out.len() >= max_files { break }
+        let _ = seen.insert(fd.path.clone())
+        let new_text = if fd.kind is .Deleted {
+            ""
+        } else {
+            read_worktree_text(repo, fd.path)? ?? ""
+        }
+        out.push(FileDeltaPair {
+            path: fd.path.clone(),
+            status: map_delta_kind(fd.kind),
+            old_text: read_blob_text(mut store, fd.old_oid)?,
+            new_text,
+        })
+    }
+    for fd in unstaged {
+        if out.len() >= max_files { break }
+        if seen.contains(fd.path) { continue }
+        let _ = seen.insert(fd.path.clone())
+        let new_text = if fd.kind is .Deleted {
+            ""
+        } else {
+            read_worktree_text(repo, fd.path)? ?? ""
+        }
+        out.push(FileDeltaPair {
+            path: fd.path.clone(),
+            status: map_delta_kind(fd.kind),
+            old_text: read_blob_text(mut store, fd.old_oid)?,
+            new_text,
+        })
+    }
+    out
+}
+
+priv fn should_check_callers(sc: SymbolChange, include_body: bool) -> bool {
+    if sc.kind == "test" || sc.kind == "section" || sc.kind == "impl" {
+        return false
+    }
+    match sc.change {
+        .SignatureChanged | .Removed => true
+        .BodyChanged => include_body && sc.is_public
+        .Added => false
+    }
+}
+
+/// Analyze symbol-level changes and external caller impact for a Git repository at `path`.
+pub fn analyze_impact(
+    path: str,
+    opts: Options = Options {},
+) -> ImpactReport needs { std.sys.Fs } fails { Error } {
+    let repo = try {
+        git.open(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error { message: "I/O error opening repo: $kind ($ep)" }
+        e => fail Error { message: "not a git repository '$path': $e" }
+    }
+    let store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail Error { message: "I/O error opening store: $kind ($ep)" }
+        e => fail Error { message: "failed to open git object store: $e" }
+    }
+
+    let scope = opts.scope.trim()
+    let pairs: Vec<FileDeltaPair> = if scope.is_empty() || scope == "worktree" || scope == "staged" || scope == "unstaged" {
+        let eff = if scope.is_empty() { "worktree" } else { scope }
+        collect_worktree_pairs(repo, mut store, eff, opts.max_files)?
+    } else if scope == "head" {
+        let new_tree: Option<git.Oid> = .Some(resolve_tree_required(repo, mut store, "HEAD")?)
+        let old_tree = resolve_tree_opt(repo, mut store, "HEAD~1")?
+        collect_tree_diff_pairs(mut store, old_tree, new_tree, opts.max_files)?
+    } else if scope.contains("..") {
+        let idx = try { scope.find("..")? } catch { std.NotFound => 0 }
+        let base_rev = scope[0..idx].trim()
+        let tip_rev = scope[idx + 2..scope.len()].trim()
+        let old_tree: Option<git.Oid> = if base_rev.is_empty() {
+            .None
+        } else {
+            .Some(resolve_tree_required(repo, mut store, base_rev)?)
+        }
+        let new_tree: Option<git.Oid> = if tip_rev.is_empty() {
+            .Some(resolve_tree_required(repo, mut store, "HEAD")?)
+        } else {
+            .Some(resolve_tree_required(repo, mut store, tip_rev)?)
+        }
+        collect_tree_diff_pairs(mut store, old_tree, new_tree, opts.max_files)?
+    } else {
+        let new_tree: Option<git.Oid> = .Some(resolve_tree_required(repo, mut store, scope)?)
+        let old_tree = resolve_tree_opt(repo, mut store, "${scope}~1")?
+        collect_tree_diff_pairs(mut store, old_tree, new_tree, opts.max_files)?
+    }
+
+    let files_out: Vec<FileImpact> = []
+    let symbols_changed: u64 = 0
+    let breaking_candidates: u64 = 0
+
+    for p in pairs {
+        let fi = analyze_file_change(p.path, p.status, p.old_text, p.new_text)
+        symbols_changed += fi.symbols.len()
+        for sc in fi.symbols {
+            if sc.is_public && (sc.change is .SignatureChanged || sc.change is .Removed) {
+                breaking_candidates += 1
+            }
+        }
+        files_out.push(move fi)
+    }
+
+    let callers: Vec<CallerImpact> = []
+    if opts.include_callers && opts.max_callers > 0 {
+        let queried = Set.new<str>()
+        for fi in files_out {
+            for sc in fi.symbols {
+                if callers.len() >= opts.max_callers {
+                    break
+                }
+                if !should_check_callers(sc, opts.callers_for_body_changes) {
+                    continue
+                }
+                if queried.contains(sc.name) {
+                    continue
+                }
+                let _ = queried.insert(sc.name.clone())
+                let rem = opts.max_callers - callers.len()
+                let refs = bloodywork.codemap.find_references(repo.root, sc.name, rem + 10)
+                for hit in refs.hits {
+                    if callers.len() >= opts.max_callers {
+                        break
+                    }
+                    if hit.is_def {
+                        continue
+                    }
+                    // Skip self-file hits when looking for external callers.
+                    if hit.file.ends_with(fi.path) {
+                        continue
+                    }
+                    callers.push(CallerImpact {
+                        symbol: sc.name.clone(),
+                        source_file: fi.path.clone(),
+                        caller_file: hit.file.clone(),
+                        line: hit.line,
+                        snippet: hit.snippet.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    ImpactReport {
+        repo_root: repo.root.clone(),
+        scope: if scope.is_empty() { "worktree" } else { scope },
+        files_changed: files_out.len(),
+        symbols_changed,
+        breaking_candidates,
+        files: files_out,
+        affected_callers: callers,
+    }
+}
+
+priv fn change_tag(k: ChangeKind) -> str {
+    match k {
+        .Added => "+"
+        .Removed => "-"
+        .SignatureChanged => "!"
+        .BodyChanged => "~"
+    }
+}
+
+priv fn status_tag(s: FileStatus) -> str {
+    match s {
+        .Added => "A"
+        .Modified => "M"
+        .Deleted => "D"
+        .TypeChanged => "T"
+    }
+}
+
+/// Render an `ImpactReport` as concise, agent-friendly text.
+pub fn format_text(r: ImpactReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(
+        "impact [${r.scope}]: ${r.files_changed} file(s), ${r.symbols_changed} symbol(s) changed, ${r.breaking_candidates} breaking candidate(s), ${r.affected_callers.len()} external caller(s)\n",
+    )
+    for fi in r.files {
+        let st = status_tag(fi.status)
+        if fi.is_binary {
+            b.push_str("\n[$st] ${fi.path} (binary)\n")
+            continue
+        }
+        b.push_str("\n[$st] ${fi.path} (+${fi.lines_added}/-${fi.lines_deleted})\n")
+        for sc in fi.symbols {
+            let ct = change_tag(sc.change)
+            let pub_tag = if sc.is_public { "pub " } else { "" }
+            b.push_str("  $ct L${sc.start_line}-${sc.end_line} [$pub_tag${sc.kind}] ${sc.name}\n")
+            if sc.change is .SignatureChanged {
+                if sc.old_signature is .Some(os) { b.push_str("      - $os\n") }
+                if sc.new_signature is .Some(ns) { b.push_str("      + $ns\n") }
+            }
+        }
+    }
+    if !r.affected_callers.is_empty() {
+        b.push_str("\nAffected external callers:\n")
+        for c in r.affected_callers {
+            b.push_str("  ${c.symbol} <- ${c.caller_file}:${c.line} | ${c.snippet}\n")
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Encode an `ImpactReport` as compact JSON.
+pub fn format_json(r: ImpactReport) -> str {
+    std.json.encode<ImpactReport>(r)
 }

@@ -25,6 +25,16 @@ test "cli parses compress, map, show, refs, status, and mcp subcommands" {
     let c4 = cli.parse<Command>(["refs", "Verdict", ".", "--json"])?
     assert c4 is .Refs { symbol: "Verdict", path: .Some("."), limit: 100, json: true }
 
+    let c_imp = cli.parse<Command>(["impact", "head", ".", "--no-callers", "--json"])?
+    assert c_imp is .Impact {
+        scope: .Some("head"),
+        path: .Some("."),
+        no_callers: true,
+        all_callers: false,
+        json: true,
+        ..
+    }
+
     let c5 = cli.parse<Command>(["mcp"])?
     assert c5 is .Mcp
 
@@ -89,6 +99,7 @@ test "serve_mcp handles compress, status, and codemap tools end-to-end" {
         assert lines[1].contains("codemap_map")
         assert lines[1].contains("codemap_show")
         assert lines[1].contains("codemap_refs")
+        assert lines[1].contains("git_impact")
         assert lines[2].contains(r#""error_count":2"#)
         assert lines[3].contains(r#""total_symbols":2"#)
         assert lines[4].contains("return n * 2")

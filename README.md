@@ -10,7 +10,7 @@ Each capability lives in its own workspace package with explicit least-privilege
 |---|---|---|
 | `bloodywork.compress` | Strip ANSI noise, deduplicate/group build & test errors, emit compact verdicts | `[]` (pure) |
 | `bloodywork.codemap` | Multi-language symbol mapper, slicer, and reference lookup (`walk` + `fuzzy`) | `[.Env, .Fs, .Random]` |
-| `bloodywork.impact` | Symbol-level Git diff and affected-caller analyzer (`git` + `diff` + `tree_sitter`) | `[.Env, .Fs]` |
+| `bloodywork.impact` | Symbol-level Git diff and affected-caller analyzer (`git` + `diff` + `codemap`) | `[.Env, .Fs, .Random]` |
 | `bloodywork.memory` | Local SQLite project knowledge & decision index (`bsqlite` + `fuzzy`) | `[.Clock, .Fs, .Random]` |
 | `bloodywork.watch` | Live background workspace watcher & diagnostics cache (`watch` + `pty`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
 | `bloodywork` (`app/`) | Unified CLI and `mcp.stdio` server wiring the 5 packages | union of member caps + `.Stdio` |

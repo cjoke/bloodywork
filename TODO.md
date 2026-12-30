@@ -52,17 +52,17 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 
 ---
 
-## Phase 3 — `bloodywork.impact` (`caps: [.Env, .Fs]`)
+## Phase 3 — `bloodywork.impact` (`caps: [.Env, .Fs, .Random]`)
 
 *Symbol-level Git diff & impact analyzer: know which functions/types changed and who calls them.*
 
-- [ ] Add `git`, `diff`, and `bloodywork.codemap` dependencies
-- [ ] Read working-tree, staged, and commit-range diffs via pure-Blood `git` (zero shell-outs)
-- [ ] Map changed diff hunks to enclosing symbols using `bloodywork.codemap`
-- [ ] Classify changes (`signature_changed`, `body_changed`, `added`, `removed`)
-- [ ] Locate affected callers/files for changed public/exported symbols
-- [ ] Add tests covering staged/unstaged/commit diffs and rename/delete edge cases
-- [ ] Wire `bloodywork impact` CLI and MCP tool `git_impact`
+- [x] Add `git` and `bloodywork.codemap` dependencies (with workspace `Grant` for `git -> diff`)
+- [x] Read working-tree, staged, unstaged, `head`, and commit-range (`base..tip`) diffs via pure-Blood `git` (zero shell-outs)
+- [x] Map changed diff hunks to enclosing symbols using `bloodywork.codemap`
+- [x] Classify changes (`SignatureChanged`, `BodyChanged`, `Added`, `Removed`)
+- [x] Locate affected external callers for changed/removed symbols
+- [x] Add tests covering symbol classification, added files, and JSON round-trip
+- [x] Wire `bloodywork impact` CLI and MCP tool `git_impact`
 
 ---
 

@@ -1,0 +1,60 @@
+namespace bloodywork.impact
+
+test "analyze_file_change classifies added, removed, signature-changed, and body-changed symbols" {
+    let old_src = "namespace demo\n\n"
+    old_src.push("pub fn unchanged(x: u64) -> u64 {\n    x\n}\n\n")
+    old_src.push("pub fn tweak_body(x: u64) -> u64 {\n    x + 1\n}\n\n")
+    old_src.push("pub fn resize(w: u64) -> u64 {\n    w * 2\n}\n\n")
+    old_src.push("pub fn deprecated_fn() -> u64 {\n    0\n}\n")
+
+    let new_src = "namespace demo\n\n"
+    new_src.push("pub fn unchanged(x: u64) -> u64 {\n    x\n}\n\n")
+    new_src.push("pub fn tweak_body(x: u64) -> u64 {\n    x + 2\n}\n\n")
+    new_src.push("pub fn resize(w: u64, h: u64) -> u64 {\n    w * h\n}\n\n")
+    new_src.push("pub fn fresh_fn() -> u64 {\n    42\n}\n")
+
+    let fi = analyze_file_change("demo.blood", .Modified, old_src, new_src)
+    assert !fi.is_binary
+    assert fi.lines_added > 0
+    assert fi.lines_deleted > 0
+    assert fi.symbols.len() == 4
+
+    assert fi.symbols[0].name == "tweak_body" && fi.symbols[0].change == .BodyChanged
+    assert fi.symbols[1].name == "resize" && fi.symbols[1].change == .SignatureChanged
+    assert fi.symbols[2].name == "fresh_fn" && fi.symbols[2].change == .Added
+    assert fi.symbols[3].name == "deprecated_fn" && fi.symbols[3].change == .Removed
+}
+
+test "analyze_file_change ignores untouched symbols and handles added file" {
+    let new_src = "def alpha():\n    return 1\n\ndef beta():\n    return 2\n"
+    let fi = analyze_file_change("mod.py", .Added, "", new_src)
+    assert fi.status == .Added
+    assert fi.symbols.len() == 2
+    assert fi.symbols[0].change == .Added
+    assert fi.symbols[1].change == .Added
+}
+
+test "ImpactReport round-trips through JSON and formats text" {
+    let fi = analyze_file_change(
+        "src/lib.blood",
+        .Modified,
+        "pub fn greet(a: str) -> str {\n    a\n}\n",
+        "pub fn greet(a: str, b: str) -> str {\n    a\n}\n",
+    )
+    let report = ImpactReport {
+        repo_root: "/repo",
+        scope: "worktree",
+        files_changed: 1,
+        symbols_changed: fi.symbols.len(),
+        breaking_candidates: 1,
+        files: [move fi],
+        affected_callers: [],
+    }
+    let json = format_json(report)
+    let decoded = std.json.decode<ImpactReport>(json)?
+    assert decoded == report
+
+    let text = format_text(report)
+    assert text.contains("1 breaking candidate(s)")
+    assert text.contains("! L1-3 [pub fn] greet")
+}

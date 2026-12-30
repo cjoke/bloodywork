@@ -37,6 +37,17 @@ priv struct CodemapRefsArgs {
     max_hits: Option<u64> = .None
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GitImpactArgs {
+    path: Option<str> = .None
+    scope: Option<str> = .None
+    include_callers: Option<bool> = .None
+    callers_for_body_changes: Option<bool> = .None
+    max_files: Option<u64> = .None
+    max_callers: Option<u64> = .None
+}
+
 @derive(Eq, Show, std.Json)
 pub struct CodemapShowPayload {
     pub root: str
@@ -72,8 +83,8 @@ pub fn build_status_report() -> StatusReport {
             },
             ModuleInfo {
                 name: "bloodywork.impact",
-                status: "scaffold",
-                caps: ["Env", "Fs"],
+                status: "ready",
+                caps: ["Env", "Fs", "Random"],
             },
             ModuleInfo {
                 name: "bloodywork.memory",
@@ -136,6 +147,15 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         move refs_schema,
     ).with_annotations(read_only_annotations("Find Symbol References"))
 
+    let impact_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository path (default '.')"},"scope":{"type":"string","description":"Diff scope: 'worktree' (default), 'staged', 'unstaged', 'head', '<rev>', or 'base..tip'"},"include_callers":{"type":"boolean","description":"Locate external callers for changed signatures/removed symbols (default true)"},"callers_for_body_changes":{"type":"boolean","description":"Also look up callers for body-only public symbol changes (default false)"},"max_files":{"type":"integer","minimum":1,"description":"Maximum changed files to inspect (default 50)"},"max_callers":{"type":"integer","minimum":0,"description":"Maximum external caller hits to return (default 50)"}}}"#,
+    )?
+    let impact_tool = mcp.Tool.new(
+        "git_impact",
+        "Analyze symbol-level Git diffs (added, removed, signature-changed, body-changed) and find affected external callers without shelling out to git.",
+        move impact_schema,
+    ).with_annotations(read_only_annotations("Analyze Git Symbol Impact"))
+
     let status_tool = mcp.Tool.new(
         "bloodywork_status",
         "Report available bloodywork modules, readiness status, and least-privilege capabilities.",
@@ -143,7 +163,14 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     ).with_annotations(read_only_annotations("Bloodywork Status"))
 
     mcp.Catalog.new(
-        tools: [move compress_tool, move map_tool, move show_tool, move refs_tool, move status_tool],
+        tools: [
+            move compress_tool,
+            move map_tool,
+            move show_tool,
+            move refs_tool,
+            move impact_tool,
+            move status_tool,
+        ],
     )?
 }
 
@@ -228,6 +255,30 @@ priv fn handle_codemap_refs_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs {
     }
 }
 
+priv fn handle_git_impact_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match try call.decode<GitImpactArgs>() {
+        .Ok(args) => {
+            let defaults = bloodywork.impact.Options {}
+            let path = args.path ?? "."
+            let opts = bloodywork.impact.Options {
+                scope: args.scope ?? defaults.scope,
+                include_callers: args.include_callers ?? defaults.include_callers,
+                callers_for_body_changes: args.callers_for_body_changes ?? defaults.callers_for_body_changes,
+                max_files: args.max_files ?? defaults.max_files,
+                max_callers: args.max_callers ?? defaults.max_callers,
+            }
+            try {
+                let report = bloodywork.impact.analyze_impact(path, opts)?
+                mcp.Tool.Result.structured<bloodywork.impact.ImpactReport>(report)?
+            } catch {
+                bloodywork.impact.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
 priv fn handle_status_tool() -> mcp.Tool.Result {
     let report = build_status_report()
     try {
@@ -257,6 +308,7 @@ pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) needs {
                 "codemap_map" => handle_codemap_map_tool(call)
                 "codemap_show" => handle_codemap_show_tool(call)
                 "codemap_refs" => handle_codemap_refs_tool(call)
+                "git_impact" => handle_git_impact_tool(call)
                 "bloodywork_status" => handle_status_tool()
                 _ => mcp.Tool.Result.error("unknown tool: $name")
             }
