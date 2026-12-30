@@ -73,3 +73,15 @@ Measured with `blood 0.0.28` release build (`7.4 MB` binary) on Ubuntu 26.04 Lin
 | `bloodywork map .` | `< 10 ms` | `5.1 MB` |
 | `bloodywork impact head --no-callers` | `< 10 ms` | `6.2 MB` |
 | Full 8-request `bloodywork mcp` session (all 5 pillars + live `blood check`) | `60 ms` | `35.1 MB` |
+
+## Support
+
+If you find `bloodywork` useful, you can support development with a coffee:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/allanolsen)
+[![Buy me a coffee (PayPal)](https://img.shields.io/badge/Buy%20me%20a%20coffee-PayPal-00457C?style=flat&logo=paypal&logoColor=white)](https://paypal.me/allanolsen)
+
+## License
+
+[MIT](LICENSE) © 2026 Allan Olsen (cjoke)
+
