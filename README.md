@@ -4,6 +4,19 @@ Fast, least-privilege native CLI and MCP server suite written in [Blood](https:/
 
 One **7.4 MB** standalone binary — zero Python, zero Node, zero `libgit2`, zero `libsqlite`, zero shell-outs for Git or SQLite.
 
+## Where `bloodywork` Fits in an Agent Stack
+
+AI coding agents burn context tokens, latency, and RAM when they read entire files, ingest thousands of raw build/test lines, or spin up heavy language servers just to get their bearings.
+
+`bloodywork` is the **fast, offline, low-memory diagnostic and context-compression layer** (`< 10 ms`, `4–6 MB` RSS). It is built to complement—not replace—specialized MCP tools:
+
+| Tool Layer | Best Used For |
+|---|---|
+| **`bloodywork`** | **Fast local overview & token savings** — zero-warmup multi-language symbol maps/slices (`codemap_*`), deduplicated build/test error verdicts (`compress_output`), offline local Git symbol-impact analysis (`git_impact`), SQLite project memory (`memory_*`), and cached watch diagnostics (`watch_diagnostics`). |
+| **Editor bridge** (e.g. [`nvim-pybridge`](https://github.com/cjoke/nvim-pybridge)) | **Live editor workflow** — reading unsaved Neovim buffers, visual selections, registers, and presenting or applying undo-safe edits directly inside your editor. |
+| **LSP MCP server** (e.g. Serena) | **Deep semantic intelligence** — type-resolved cross-file references and LSP-backed symbol renames/refactorings when a full language server is worth the warmup and RAM. |
+| **GitHub MCP server** | **Remote Git collaboration** — creating repositories, issues, pull requests, reviews, and releases on GitHub (while `bloodywork`'s `git_impact` inspects your local `.git` worktree/commits offline). |
+
 ## Capabilities & Least-Privilege Architecture
 
 Each capability lives in its own Blood workspace package with minimal explicit `caps`; concrete host `provide { ... }` layers are wired only in `app/` and `test` blocks:
@@ -17,6 +30,12 @@ Each capability lives in its own Blood workspace package with minimal explicit `
 | `bloodywork.watch` | Pure-Blood recursive `.gitignore`-aware workspace watcher and compressed diagnostics cache (`watch` + `std.sys.Process` + `compress`) | `[.Clock, .Env, .Fs, .Process, .Scheduler]` |
 | `bloodywork` (`app/`) | Unified CLI (`cli.Command`) and dual-era MCP stdio server (`mcp` + `mcp.stdio`, 11 tools) | union of member caps + `.Stdio` |
 
+## Documentation
+
+- [Install & MCP Client Setup Guide](docs/install-and-mcp.md) — step-by-step build/install and MCP config for **Antigravity (`agy`)**, **Claude (Claude Code & Desktop)**, and **Cursor**
+- [Developer Reference](docs/developer-reference.md) — CLI subcommands, all 11 MCP tool contracts, and public `pkg/*` APIs
+- [Technical Architecture](docs/architecture.md) — workspace coupling, capability/effect boundaries, SQLite IoC, and sans-I/O MCP pipeline
+
 ## Build & Install
 
 ```sh
@@ -29,7 +48,7 @@ blood build --release bloodywork.main -o ~/.local/bin/bloodywork
 ```sh
 bloodywork status [--json]
 bloodywork compress [LOG_FILE] [--no-warnings] [--max-groups N] [--tail N] [--json]
-bloodywork map [PATH] [-q QUERY] [-k KIND] [--max-files N] [--max-symbols N] [--json]
+bloodywork map [PATH] [-q QUERY] [-k KIND] [-p|--public] [--max-files N] [--max-symbols N] [--json]
 bloodywork show SYMBOL [PATH] [-n LIMIT] [--json]
 bloodywork refs SYMBOL [PATH] [-n LIMIT] [--json]
 bloodywork impact [worktree|staged|unstaged|head|REV|A..B] [PATH] [--no-callers] [--all-callers] [--json]
