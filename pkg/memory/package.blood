@@ -1,6 +1,12 @@
 /// `bloodywork.memory`: fast local SQLite project knowledge and session memory index.
+/// Storage-agnostic over `sql.Db` (`caps: [.Clock]`); concrete `sql.sqlite` layer is wired by callers and tests.
 Package {
     name: "bloodywork.memory"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Random]
+    caps: [.Clock]
+    test_caps: [.Clock, .Fs, .Random, .Stdio]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }, Dep { name: "fuzzy", source: .Blood }]
 }

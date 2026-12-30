@@ -1,9 +1,353 @@
+/// Local SQLite project knowledge and session memory index.
+///
+/// Pure over `sql.Db` and `std.sys.Clock` (`caps: [.Clock]`); callers wire `sql.sqlite.Open`
+/// for disk persistence or `sql.sqlite.Memory` for deterministic in-memory tests.
 namespace bloodywork.memory
 
-pub fn greet() -> str {
-    "hello from bloodywork.memory\n"
+/// Error raised by memory store operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
 }
 
-test "greets" {
-    assert greet() == "hello from bloodywork.memory\n"
+/// One persisted project note, decision, or convention.
+@derive(Eq, Show, std.Json, sql.Row)
+pub struct Note {
+    pub id: i64
+    pub project: str
+    pub kind: str
+    pub title: str
+    pub body: str
+    pub tags: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Input payload for `remember`.
+@derive(Eq, Show, std.Json)
+pub struct SaveInput {
+    pub project: str = ""
+    pub kind: str = "note"
+    pub title: str
+    pub body: str
+    pub tags: str = ""
+}
+
+/// Query and filter options for `recall`.
+@derive(Eq, Show, std.Json)
+pub struct SearchOptions {
+    pub query: str = ""
+    @std.Json(omit_empty: true)
+    pub project: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub tag: Option<str> = .None
+    pub limit: u64 = 20
+}
+
+/// Ranked note match returned by `recall`.
+@derive(Eq, Show, std.Json)
+pub struct SearchHit {
+    pub score: i64
+    pub note: Note
+}
+
+/// Result returned by `recall`.
+@derive(Eq, Show, std.Json)
+pub struct SearchResult {
+    pub query: str
+    pub total_scanned: u64
+    pub hits: Vec<SearchHit>
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn normalize_tags(raw: str) -> str {
+    let parts = raw.replace(",", " ").split(" ")
+    let cleaned: Vec<str> = []
+    let seen = Set.new<str>()
+    for p in parts {
+        let t = std.text.ascii_lower_str(p.trim())
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            cleaned.push(move t)
+        }
+    }
+    std.text.join(cleaned, ",")
+}
+
+priv fn note_has_tag(tags_csv: str, want: str) -> bool {
+    let needle = std.text.ascii_lower_str(want.trim())
+    if needle.is_empty() {
+        return true
+    }
+    let parts = tags_csv.split(",")
+    for p in parts {
+        if std.text.ascii_lower_str(p.trim()) == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensure the `notes` table and indexes exist (idempotent).
+pub fn init_schema() needs { sql.Db } fails { Error } {
+    let ddl = "CREATE TABLE IF NOT EXISTS notes ("
+    ddl.push("id INTEGER PRIMARY KEY AUTOINCREMENT, ")
+    ddl.push("project TEXT NOT NULL DEFAULT '', ")
+    ddl.push("kind TEXT NOT NULL DEFAULT 'note', ")
+    ddl.push("title TEXT NOT NULL, ")
+    ddl.push("body TEXT NOT NULL, ")
+    ddl.push("tags TEXT NOT NULL DEFAULT '', ")
+    ddl.push("created_at INTEGER NOT NULL, ")
+    ddl.push("updated_at INTEGER NOT NULL")
+    ddl.push(");\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);\n")
+    try {
+        sql.exec_script(ddl)?
+    } catch {
+        e => fail Error { message: "failed to initialize memory schema: $e" }
+    }
+}
+
+/// Save a note. If a note with the same `(project, title)` already exists, updates it in place.
+pub fn remember(input: SaveInput) -> Note needs { sql.Db, std.sys.Clock } fails { Error } {
+    let title = input.title.trim()
+    if title.is_empty() {
+        fail Error { message: "note title must not be empty" }
+    }
+    let project = input.project.trim()
+    let kind = if input.kind.trim().is_empty() { "note" } else { input.kind.trim() }
+    let body = input.body.trim()
+    let tags = normalize_tags(input.tags)
+    let ts = now_unix_secs()
+
+    let existing = try {
+        sql.query_as<Note>(
+            "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE project = ? AND title = ? LIMIT 1",
+            [sql.text(project), sql.text(title)],
+        )?
+    } catch {
+        e => fail Error { message: "failed to check existing note: $e" }
+    }
+
+    if !existing.is_empty() {
+        let id = existing[0].id
+        try {
+            let _ = sql.exec(
+                "UPDATE notes SET kind = ?, body = ?, tags = ?, updated_at = ? WHERE id = ?",
+                [
+                    sql.text(kind),
+                    sql.text(body),
+                    sql.text(tags),
+                    sql.int(ts),
+                    sql.int(id),
+                ],
+            )?
+            return sql.query_one<Note>(
+                "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail Error { message: "failed to update note #$id: $e" }
+        }
+    }
+
+    try {
+        sql.returning_one<Note>(
+            "INSERT INTO notes(project, kind, title, body, tags, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?) RETURNING id, project, kind, title, body, tags, created_at, updated_at",
+            [
+                sql.text(project),
+                sql.text(kind),
+                sql.text(title),
+                sql.text(body),
+                sql.text(tags),
+                sql.int(ts),
+                sql.int(ts),
+            ],
+        )?
+    } catch {
+        e => fail Error { message: "failed to insert note: $e" }
+    }
+}
+
+/// Fetch one note by ID.
+pub fn get_note(id: i64) -> Option<Note> needs { sql.Db } fails { Error } {
+    let rows = try {
+        sql.query_as<Note>(
+            "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE id = ? LIMIT 1",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail Error { message: "failed to load note #$id: $e" }
+    }
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+/// List recent notes, optionally filtered by `project`.
+pub fn list_notes(
+    project: Option<str> = .None,
+    limit: u64 = 50,
+) -> Vec<Note> needs { sql.Db } fails { Error } {
+    let lim: i64 = if limit == 0 { 50i64 } else { limit.to_i64() }
+    try {
+        match project {
+            .Some(proj) if !proj.trim().is_empty() => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE project = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    [sql.text(proj.trim()), sql.int(lim)],
+                )?
+            }
+            _ => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    [sql.int(lim)],
+                )?
+            }
+        }
+    } catch {
+        e => fail Error { message: "failed to list notes: $e" }
+    }
+}
+
+/// Search notes with optional project/kind/tag filters and Smith-Waterman fuzzy ranking.
+pub fn recall(opts: SearchOptions = SearchOptions {}) -> SearchResult needs { sql.Db } fails { Error } {
+    let rows = try {
+        match (opts.project, opts.kind) {
+            (.Some(p), .Some(k)) if !p.trim().is_empty() && !k.trim().is_empty() => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE project = ? AND kind = ? ORDER BY updated_at DESC, id DESC",
+                    [sql.text(p.trim()), sql.text(k.trim())],
+                )?
+            }
+            (.Some(p), _) if !p.trim().is_empty() => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE project = ? ORDER BY updated_at DESC, id DESC",
+                    [sql.text(p.trim())],
+                )?
+            }
+            (_, .Some(k)) if !k.trim().is_empty() => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes WHERE kind = ? ORDER BY updated_at DESC, id DESC",
+                    [sql.text(k.trim())],
+                )?
+            }
+            _ => {
+                sql.query_as<Note>(
+                    "SELECT id, project, kind, title, body, tags, created_at, updated_at FROM notes ORDER BY updated_at DESC, id DESC",
+                    [],
+                )?
+            }
+        }
+    } catch {
+        e => fail Error { message: "failed to query notes: $e" }
+    }
+
+    let q = opts.query.trim()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<SearchHit> = []
+    let scanned: u64 = 0
+
+    for note in rows {
+        if opts.tag is .Some(t) {
+            if !note_has_tag(note.tags, t) {
+                continue
+            }
+        }
+        scanned += 1
+        if q.is_empty() {
+            scored.push(SearchHit { score: note.updated_at, note: note.clone() })
+            continue
+        }
+        let title_score = matcher.score_only(q, note.title)
+        let tag_score = matcher.score_only(q, note.tags)
+        let body_score = matcher.score_only(q, note.body)
+
+        let matched = false
+        let best: i64 = -1_000_000i64
+        if title_score is .Some(s) {
+            let boosted = s * 2i64 + 50i64
+            if !matched || boosted > best { best = boosted }
+            matched = true
+        }
+        if tag_score is .Some(s) {
+            let boosted = s + 25i64
+            if !matched || boosted > best { best = boosted }
+            matched = true
+        }
+        if body_score is .Some(s) {
+            if !matched || s > best { best = s }
+            matched = true
+        }
+        if matched {
+            scored.push(SearchHit { score: best, note: note.clone() })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else if a.note.updated_at != b.note.updated_at {
+            if a.note.updated_at > b.note.updated_at { .Less } else { .Greater }
+        } else if a.note.id != b.note.id {
+            if a.note.id > b.note.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    let cap = if opts.limit == 0 { 20 } else { opts.limit }
+    let out: Vec<SearchHit> = []
+    let lim = if scored.len() < cap { scored.len() } else { cap }
+    for i in 0..lim {
+        out.push(scored[i].clone())
+    }
+
+    SearchResult {
+        query: q,
+        total_scanned: scanned,
+        hits: out,
+    }
+}
+
+/// Delete a note by ID. Returns `true` if a row was removed.
+pub fn forget(id: i64) -> bool needs { sql.Db } fails { Error } {
+    let affected = try {
+        sql.exec("DELETE FROM notes WHERE id = ?", [sql.int(id)])?
+    } catch {
+        e => fail Error { message: "failed to delete note #$id: $e" }
+    }
+    affected > 0i64
+}
+
+/// Render a single `Note` as compact text.
+pub fn format_note_text(n: Note) -> str {
+    let proj = if n.project.is_empty() { "" } else { " [${n.project}]" }
+    let tags = if n.tags.is_empty() { "" } else { " #${n.tags}" }
+    "#${n.id} (${n.kind})$proj ${n.title}$tags\n  ${n.body}\n"
+}
+
+/// Render a `SearchResult` as concise text.
+pub fn format_search_text(r: SearchResult) -> str {
+    let b = std.bytes.Bytes.new()
+    let label = if r.query.is_empty() { "(all)" } else { "'${r.query}'" }
+    b.push_str("memory recall $label: ${r.hits.len()} hit(s) (scanned ${r.total_scanned})\n")
+    for h in r.hits {
+        b.push_str(format_note_text(h.note))
+    }
+    b.into_str_lossy()
+}
+
+/// Render a list of notes as concise text.
+pub fn format_list_text(notes: [Note]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("memory list: ${notes.len()} note(s)\n")
+    for n in notes {
+        b.push_str(format_note_text(n))
+    }
+    b.into_str_lossy()
 }

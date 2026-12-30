@@ -66,15 +66,15 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 
 ---
 
-## Phase 4 — `bloodywork.memory` (`caps: [.Clock, .Fs, .Random]`)
+## Phase 4 — `bloodywork.memory` (`caps: [.Clock]`)
 
 *Fast local SQLite project knowledge & session memory index.*
 
-- [ ] Add `sql` + `sql.sqlite` (or `bsqlite`) and `fuzzy` dependencies
-- [ ] Define SQLite schema & migrations (`notes`: id, project, kind, tags, title, body, updated_at)
-- [ ] Implement `remember`, `recall` (ranked search with tag/project filters), `list`, and `forget`
-- [ ] Add deterministic tests using `sql.sqlite.Memory` and `std.sys.Clock.Fixed`
-- [ ] Wire `bloodywork memory` CLI and MCP tools (`memory_save`, `memory_search`, `memory_list`, `memory_delete`)
+- [x] Add `sql` and `fuzzy` dependencies to `pkg/memory` (keeping `pkg/memory` storage-agnostic over `sql.Db`), and wire `sql.sqlite` in `app/` + `pkg/memory` `test_deps`
+- [x] Define SQLite schema & idempotent init (`notes`: id, project, kind, title, body, tags, created_at, updated_at)
+- [x] Implement `remember` (upsert by `project + title`), `recall` (fuzzy-ranked search with project/kind/tag filters), `list_notes`, `get_note`, and `forget`
+- [x] Add deterministic tests using `sql.sqlite.Memory`, `std.sys.Clock.Fixed`, and `std.sys.Random.Fixed`
+- [x] Wire `bloodywork remember|recall|forget` CLI and MCP tools (`memory_save`, `memory_search`, `memory_list`, `memory_delete`)
 
 ---
 

@@ -1,0 +1,103 @@
+namespace bloodywork.memory
+
+test "remember inserts, upserts by project+title, and forget removes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        // Idempotent second call
+        init_schema()?
+
+        let n1 = remember(SaveInput {
+            project: "bloodywork",
+            kind: "decision",
+            title: "Use least-privilege caps",
+            body: "Keep pure logic in caps: [] packages.",
+            tags: "Architecture, Security, architecture",
+        })?
+        assert n1.id > 0i64
+        assert n1.tags == "architecture,security"
+
+        // Upsert same (project, title) updates in place instead of duplicating.
+        let n2 = remember(SaveInput {
+            project: "bloodywork",
+            kind: "decision",
+            title: "Use least-privilege caps",
+            body: "Keep pure logic in caps: [] and wire SQLite only in app/.",
+            tags: "architecture,sql",
+        })?
+        assert n2.id == n1.id
+        assert n2.body.contains("SQLite")
+        assert n2.tags == "architecture,sql"
+
+        let loaded = get_note(n1.id)?
+        assert loaded is .Some(found) && found.id == n1.id
+
+        assert forget(n1.id)?
+        assert !forget(n1.id)?
+        assert get_note(n1.id)? is .None
+    }
+}
+
+test "recall ranks title matches above body matches and filters by project, kind, and tag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        let _ = remember(SaveInput {
+            project: "bloodywork",
+            kind: "quirk",
+            title: "Git index options",
+            body: "Always use Options.with_oids() for worktree diffs.",
+            tags: "git,diff",
+        })?
+        let _ = remember(SaveInput {
+            project: "bloodywork",
+            kind: "decision",
+            title: "CLI design",
+            body: "Mention git diffs in help text.",
+            tags: "cli",
+        })?
+        let _ = remember(SaveInput {
+            project: "other",
+            kind: "quirk",
+            title: "Git hooks",
+            body: "Pre-commit hook note.",
+            tags: "git",
+        })?
+
+        let res = recall(SearchOptions {
+            query: "git",
+            project: .Some("bloodywork"),
+        })?
+        assert res.total_scanned == 2
+        assert res.hits.len() == 2
+        assert res.hits[0].note.title == "Git index options"
+
+        let by_tag = recall(SearchOptions {
+            query: "",
+            project: .Some("bloodywork"),
+            tag: .Some("CLI"),
+        })?
+        assert by_tag.hits.len() == 1
+        assert by_tag.hits[0].note.title == "CLI design"
+
+        let listed = list_notes(.Some("bloodywork"), 10)?
+        assert listed.len() == 2
+    }
+}
+
+test "SearchResult round-trips through JSON and formats text" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = remember(SaveInput {
+            project: "bloodywork",
+            kind: "note",
+            title: "VM lane",
+            body: "Pure tests run fast on --engine vm.",
+            tags: "testing",
+        })?
+        let r = recall(SearchOptions { query: "vm" })?
+        let encoded = std.json.encode<SearchResult>(r)
+        let decoded = std.json.decode<SearchResult>(encoded)?
+        assert decoded == r
+        assert format_search_text(r).contains("VM lane")
+    }
+}

@@ -35,6 +35,22 @@ test "cli parses compress, map, show, refs, status, and mcp subcommands" {
         ..
     }
 
+    let c_rem = cli.parse<Command>(["remember", "Caps rule", "Keep pure", "-p", "bw", "-t", "arch", "--json"])?
+    assert c_rem is .Remember {
+        title: "Caps rule",
+        body: "Keep pure",
+        project: "bw",
+        tags: "arch",
+        json: true,
+        ..
+    }
+
+    let c_rec = cli.parse<Command>(["recall", "caps", "-t", "arch", "--json"])?
+    assert c_rec is .Recall { query: .Some("caps"), tag: .Some("arch"), json: true, .. }
+
+    let c_fgt = cli.parse<Command>(["forget", "42"])?
+    assert c_fgt is .Forget { id: 42, json: false, .. }
+
     let c5 = cli.parse<Command>(["mcp"])?
     assert c5 is .Mcp
 
@@ -68,7 +84,7 @@ test "run_compress reads from MemFs and emits JSON verdict" {
 }
 
 test "serve_mcp handles compress, status, and codemap tools end-to-end" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("ws/src")?
         std.sys.write_text(
             "ws/src/calc.py",
@@ -100,6 +116,10 @@ test "serve_mcp handles compress, status, and codemap tools end-to-end" {
         assert lines[1].contains("codemap_show")
         assert lines[1].contains("codemap_refs")
         assert lines[1].contains("git_impact")
+        assert lines[1].contains("memory_save")
+        assert lines[1].contains("memory_search")
+        assert lines[1].contains("memory_list")
+        assert lines[1].contains("memory_delete")
         assert lines[2].contains(r#""error_count":2"#)
         assert lines[3].contains(r#""total_symbols":2"#)
         assert lines[4].contains("return n * 2")

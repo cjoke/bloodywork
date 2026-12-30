@@ -19,5 +19,10 @@ Workspace {
                 "blood_edit_replace",
             ]
         }
+        Grant {
+            via: ["sql.sqlite", "bsqlite"]
+            source: .Blood
+            caps: [.Clock, .Fs, .Random, .Stdio]
+        }
     ]
 }

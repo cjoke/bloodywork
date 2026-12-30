@@ -76,6 +76,49 @@ pub enum Command {
         @cli.Command(help: "Emit compact JSON instead of text")
         json: bool
     }
+    @cli.Command(help: "Save or update a note in the local SQLite memory index")
+    Remember {
+        @cli.Command(positional: true, help: "Short note title (upserts by project+title)")
+        title: str
+        @cli.Command(positional: true, help: "Note content")
+        body: str
+        @cli.Command(short: "p", long: "project", help: "Project name", default: "")
+        project: str
+        @cli.Command(short: "k", long: "kind", help: "Note kind (note, decision, quirk, convention)", default: "note")
+        kind: str
+        @cli.Command(short: "t", long: "tags", help: "Comma/space separated tags", default: "")
+        tags: str
+        @cli.Command(long: "db", help: "SQLite database path", default: ".bloodywork/memory.db")
+        db: str
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
+    @cli.Command(help: "Search or list notes in the local SQLite memory index")
+    Recall {
+        @cli.Command(positional: true, help: "Fuzzy search query (omit to list recent notes)")
+        query: Option<str>
+        @cli.Command(short: "p", long: "project", help: "Filter by project")
+        project: Option<str>
+        @cli.Command(short: "k", long: "kind", help: "Filter by kind")
+        kind: Option<str>
+        @cli.Command(short: "t", long: "tag", help: "Filter by tag")
+        tag: Option<str>
+        @cli.Command(short: "n", long: "limit", help: "Maximum hits to display", default: "20")
+        limit: u64
+        @cli.Command(long: "db", help: "SQLite database path", default: ".bloodywork/memory.db")
+        db: str
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
+    @cli.Command(help: "Delete a note by ID from the local SQLite memory index")
+    Forget {
+        @cli.Command(positional: true, help: "Note ID to delete")
+        id: i64
+        @cli.Command(long: "db", help: "SQLite database path", default: ".bloodywork/memory.db")
+        db: str
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
     @cli.Command(help: "Run the newline-delimited JSON-RPC MCP server over stdio")
     Mcp
     @cli.Command(help: "Show workspace modules and least-privilege capability status")
@@ -214,6 +257,99 @@ pub fn run_impact(
     write_stdout("impact", out)
 }
 
+pub fn run_remember(
+    db: str,
+    input: bloodywork.memory.SaveInput,
+    as_json: bool,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let note = try {
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+            bloodywork.memory.init_schema()?
+            bloodywork.memory.remember(input)?
+        }
+    } catch {
+        bloodywork.memory.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork remember: $message")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("bloodywork remember: sqlite error: $e")
+            return 1
+        }
+    }
+    let out = if as_json {
+        let j = std.json.encode<bloodywork.memory.Note>(note)
+        "$j\n"
+    } else {
+        bloodywork.memory.format_note_text(note)
+    }
+    write_stdout("remember", out)
+}
+
+pub fn run_recall(
+    db: str,
+    opts: bloodywork.memory.SearchOptions,
+    as_json: bool,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let res = try {
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+            bloodywork.memory.init_schema()?
+            bloodywork.memory.recall(opts)?
+        }
+    } catch {
+        bloodywork.memory.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork recall: $message")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("bloodywork recall: sqlite error: $e")
+            return 1
+        }
+    }
+    let out = if as_json {
+        let j = std.json.encode<bloodywork.memory.SearchResult>(res)
+        "$j\n"
+    } else {
+        bloodywork.memory.format_search_text(res)
+    }
+    write_stdout("recall", out)
+}
+
+pub fn run_forget(
+    db: str,
+    id: i64,
+    as_json: bool,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let deleted = try {
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+            bloodywork.memory.init_schema()?
+            bloodywork.memory.forget(id)?
+        }
+    } catch {
+        bloodywork.memory.Error { message } => {
+            std.sys.Stdio.eprintln("bloodywork forget: $message")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("bloodywork forget: sqlite error: $e")
+            return 1
+        }
+    }
+    let out = if as_json {
+        let payload = MemoryDeletePayload { db_path: db.clone(), id, deleted }
+        let j = std.json.encode<MemoryDeletePayload>(payload)
+        "$j\n"
+    } else if deleted {
+        "deleted note #$id\n"
+    } else {
+        "note #$id not found\n"
+    }
+    if write_stdout("forget", out) != 0 {
+        return 1
+    }
+    if deleted { 0 } else { 1 }
+}
+
 pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
     let report = build_status_report()
     let out = if as_json {
@@ -235,7 +371,9 @@ pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
     write_stdout("status", out)
 }
 
-pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn dispatch(
+    cmd: Command,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     match cmd {
         .Compress { file, json, no_warnings, max_groups, tail_lines } => {
             let opts = bloodywork.compress.Options {
@@ -270,11 +408,36 @@ pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             run_impact(path, opts, json)
         }
+        .Remember { title, body, project, kind, tags, db, json } => {
+            let input = bloodywork.memory.SaveInput {
+                project: project.clone(),
+                kind: kind.clone(),
+                title: title.clone(),
+                body: body.clone(),
+                tags: tags.clone(),
+            }
+            run_remember(db, input, json)
+        }
+        .Recall { query, project, kind, tag, limit, db, json } => {
+            let eff_q = match query {
+                .Some(q) => q.clone()
+                .None => ""
+            }
+            let opts = bloodywork.memory.SearchOptions {
+                query: eff_q,
+                project: project.clone(),
+                kind: kind.clone(),
+                tag: tag.clone(),
+                limit,
+            }
+            run_recall(db, opts, json)
+        }
+        .Forget { id, db, json } => run_forget(db, id, json)
         .Mcp => serve_mcp()
         .Status { json } => run_status(json)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     cli.run_as<Command>("bloodywork", "0.1.0") { cmd => dispatch(cmd) }
 }

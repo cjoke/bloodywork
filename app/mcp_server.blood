@@ -48,6 +48,57 @@ priv struct GitImpactArgs {
     max_callers: Option<u64> = .None
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MemorySaveArgs {
+    title: str
+    body: str
+    project: Option<str> = .None
+    kind: Option<str> = .None
+    tags: Option<str> = .None
+    db_path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MemorySearchArgs {
+    query: Option<str> = .None
+    project: Option<str> = .None
+    kind: Option<str> = .None
+    tag: Option<str> = .None
+    limit: Option<u64> = .None
+    db_path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MemoryListArgs {
+    project: Option<str> = .None
+    limit: Option<u64> = .None
+    db_path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MemoryDeleteArgs {
+    id: i64
+    db_path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryListPayload {
+    pub db_path: str
+    pub count: u64
+    pub notes: Vec<bloodywork.memory.Note>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryDeletePayload {
+    pub db_path: str
+    pub id: i64
+    pub deleted: bool
+}
+
 @derive(Eq, Show, std.Json)
 pub struct CodemapShowPayload {
     pub root: str
@@ -88,8 +139,8 @@ pub fn build_status_report() -> StatusReport {
             },
             ModuleInfo {
                 name: "bloodywork.memory",
-                status: "scaffold",
-                caps: ["Clock", "Fs", "Random"],
+                status: "ready",
+                caps: ["Clock"],
             },
             ModuleInfo {
                 name: "bloodywork.watch",
@@ -109,6 +160,18 @@ priv fn read_only_annotations(title: str) -> mcp.Tool.Annotations {
         open_world_hint: .Some(false),
     }
 }
+
+priv fn write_annotations(title: str, destructive: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(!destructive),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv const DEFAULT_MEMORY_DB: str = ".bloodywork/memory.db"
 
 priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let compress_schema = mcp.Schema.parse(
@@ -156,6 +219,42 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         move impact_schema,
     ).with_annotations(read_only_annotations("Analyze Git Symbol Impact"))
 
+    let memory_save_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"title":{"type":"string","description":"Short unique title (upserts by project+title)"},"body":{"type":"string","description":"Knowledge, decision, or note content"},"project":{"type":"string","description":"Optional project identifier"},"kind":{"type":"string","description":"Note kind: note, decision, quirk, convention (default 'note')"},"tags":{"type":"string","description":"Comma or space separated tags"},"db_path":{"type":"string","description":"SQLite file path (default '.bloodywork/memory.db')"}},"required":["title","body"]}"#,
+    )?
+    let memory_save_tool = mcp.Tool.new(
+        "memory_save",
+        "Persist or update a project knowledge note in the local SQLite memory index.",
+        move memory_save_schema,
+    ).with_annotations(write_annotations("Save Project Memory", false))
+
+    let memory_search_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy search query (empty returns recent notes)"},"project":{"type":"string","description":"Optional project filter"},"kind":{"type":"string","description":"Optional kind filter"},"tag":{"type":"string","description":"Optional single tag filter"},"limit":{"type":"integer","minimum":1,"description":"Maximum hits to return (default 20)"},"db_path":{"type":"string","description":"SQLite file path (default '.bloodywork/memory.db')"}}}"#,
+    )?
+    let memory_search_tool = mcp.Tool.new(
+        "memory_search",
+        "Search local SQLite project knowledge and session memory with fuzzy ranking.",
+        move memory_search_schema,
+    ).with_annotations(read_only_annotations("Search Project Memory"))
+
+    let memory_list_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"project":{"type":"string","description":"Optional project filter"},"limit":{"type":"integer","minimum":1,"description":"Maximum notes to list (default 50)"},"db_path":{"type":"string","description":"SQLite file path (default '.bloodywork/memory.db')"}}}"#,
+    )?
+    let memory_list_tool = mcp.Tool.new(
+        "memory_list",
+        "List recent notes from the local SQLite project memory index.",
+        move memory_list_schema,
+    ).with_annotations(read_only_annotations("List Project Memory"))
+
+    let memory_delete_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"id":{"type":"integer","description":"Numeric note ID to remove"},"db_path":{"type":"string","description":"SQLite file path (default '.bloodywork/memory.db')"}},"required":["id"]}"#,
+    )?
+    let memory_delete_tool = mcp.Tool.new(
+        "memory_delete",
+        "Delete a note by ID from the local SQLite project memory index.",
+        move memory_delete_schema,
+    ).with_annotations(write_annotations("Delete Project Memory", true))
+
     let status_tool = mcp.Tool.new(
         "bloodywork_status",
         "Report available bloodywork modules, readiness status, and least-privilege capabilities.",
@@ -169,6 +268,10 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             move show_tool,
             move refs_tool,
             move impact_tool,
+            move memory_save_tool,
+            move memory_search_tool,
+            move memory_list_tool,
+            move memory_delete_tool,
             move status_tool,
         ],
     )?
@@ -279,6 +382,119 @@ priv fn handle_git_impact_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { s
     }
 }
 
+priv fn handle_memory_save_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match try call.decode<MemorySaveArgs>() {
+        .Ok(args) => {
+            let db_path = args.db_path ?? DEFAULT_MEMORY_DB
+            let input = bloodywork.memory.SaveInput {
+                project: args.project ?? "",
+                kind: args.kind ?? "note",
+                title: args.title,
+                body: args.body,
+                tags: args.tags ?? "",
+            }
+            try {
+                let note = provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                    bloodywork.memory.init_schema()?
+                    bloodywork.memory.remember(input)?
+                }
+                mcp.Tool.Result.structured<bloodywork.memory.Note>(note)?
+            } catch {
+                bloodywork.memory.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+                e => mcp.Tool.Result.error("sqlite error: $e")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_memory_search_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match try call.decode<MemorySearchArgs>() {
+        .Ok(args) => {
+            let db_path = args.db_path ?? DEFAULT_MEMORY_DB
+            let opts = bloodywork.memory.SearchOptions {
+                query: args.query ?? "",
+                project: args.project,
+                kind: args.kind,
+                tag: args.tag,
+                limit: args.limit ?? 20,
+            }
+            try {
+                let res = provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                    bloodywork.memory.init_schema()?
+                    bloodywork.memory.recall(opts)?
+                }
+                mcp.Tool.Result.structured<bloodywork.memory.SearchResult>(res)?
+            } catch {
+                bloodywork.memory.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+                e => mcp.Tool.Result.error("sqlite error: $e")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_memory_list_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match try call.decode<MemoryListArgs>() {
+        .Ok(args) => {
+            let db_path = args.db_path ?? DEFAULT_MEMORY_DB
+            let limit = args.limit ?? 50
+            try {
+                let notes = provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                    bloodywork.memory.init_schema()?
+                    bloodywork.memory.list_notes(args.project, limit)?
+                }
+                let payload = MemoryListPayload {
+                    db_path: db_path.clone(),
+                    count: notes.len(),
+                    notes,
+                }
+                mcp.Tool.Result.structured<MemoryListPayload>(payload)?
+            } catch {
+                bloodywork.memory.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+                e => mcp.Tool.Result.error("sqlite error: $e")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_memory_delete_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match try call.decode<MemoryDeleteArgs>() {
+        .Ok(args) => {
+            let db_path = args.db_path ?? DEFAULT_MEMORY_DB
+            try {
+                let deleted = provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                    bloodywork.memory.init_schema()?
+                    bloodywork.memory.forget(args.id)?
+                }
+                let payload = MemoryDeletePayload {
+                    db_path: db_path.clone(),
+                    id: args.id,
+                    deleted,
+                }
+                mcp.Tool.Result.structured<MemoryDeletePayload>(payload)?
+            } catch {
+                bloodywork.memory.Error { message } => mcp.Tool.Result.error(message)
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+                e => mcp.Tool.Result.error("sqlite error: $e")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
 priv fn handle_status_tool() -> mcp.Tool.Result {
     let report = build_status_report()
     try {
@@ -298,7 +514,10 @@ pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
 }
 
 /// Handle one sans-I/O `mcp.Event` produced by `session`.
-pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) needs { std.sys.Fs } {
+pub fn handle_mcp_event(
+    mut session: mcp.Session,
+    move event: mcp.Event,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     match move event {
         .CallTool(call) => {
             let id = call.id
@@ -309,6 +528,10 @@ pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) needs {
                 "codemap_show" => handle_codemap_show_tool(call)
                 "codemap_refs" => handle_codemap_refs_tool(call)
                 "git_impact" => handle_git_impact_tool(call)
+                "memory_save" => handle_memory_save_tool(call)
+                "memory_search" => handle_memory_search_tool(call)
+                "memory_list" => handle_memory_list_tool(call)
+                "memory_delete" => handle_memory_delete_tool(call)
                 "bloodywork_status" => handle_status_tool()
                 _ => mcp.Tool.Result.error("unknown tool: $name")
             }
@@ -319,7 +542,7 @@ pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) needs {
 }
 
 /// Serve bloodywork MCP tools over newline-delimited JSON-RPC on stdio.
-pub fn serve_mcp() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn serve_mcp() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
         let session = new_mcp_session()?
         let runner = mcp.stdio.Runner.new()
