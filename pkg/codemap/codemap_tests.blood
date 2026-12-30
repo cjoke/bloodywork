@@ -1,0 +1,127 @@
+namespace bloodywork.codemap
+
+test "extract_symbols parses Blood structs, functions, services, and tests" {
+    let src = "namespace demo\n"
+    src.push("pub struct Item {\n")
+    src.push("    pub id: u64\n")
+    src.push("}\n\n")
+    src.push("pub fn helper(x: u64) -> u64 {\n")
+    src.push("    x + 1\n")
+    src.push("}\n\n")
+    src.push("service Store {\n")
+    src.push("    fn get(id: u64) -> Item\n")
+    src.push("}\n\n")
+    src.push("test \"works\" {\n")
+    src.push("    assert helper(1) == 2\n")
+    src.push("}\n")
+
+    let syms = extract_symbols("demo.blood", src)
+    assert syms.len() == 4
+    assert syms[0].name == "Item" && syms[0].kind == .Struct && syms[0].start_line == 2 && syms[0].end_line == 4 && syms[0].is_public
+    assert syms[1].name == "helper" && syms[1].kind == .Fn && syms[1].start_line == 6 && syms[1].end_line == 8
+    assert syms[2].name == "Store" && syms[2].kind == .Service && syms[2].start_line == 10 && syms[2].end_line == 12
+    assert syms[3].name == "works" && syms[3].kind == .Test && syms[3].start_line == 14 && syms[3].end_line == 16
+}
+
+test "extract_symbols handles multi-line function parameter lists" {
+    let src = "pub fn many_params(\n"
+    src.push("    a: u64,\n")
+    src.push("    b: u64,\n")
+    src.push("    c: u64,\n")
+    src.push("    d: u64,\n")
+    src.push("    e: u64,\n")
+    src.push("    f: u64,\n")
+    src.push(") -> u64 {\n")
+    src.push("    a + b + c + d + e + f\n")
+    src.push("}\n")
+
+    let syms = extract_symbols("long.blood", src)
+    assert syms.len() == 1
+    assert syms[0].name == "many_params"
+    assert syms[0].start_line == 1
+    assert syms[0].end_line == 10
+}
+
+test "extract_symbols parses Python classes and indented methods" {
+    let src = "class Cache:\n"
+    src.push("    def get(self, key):\n")
+    src.push("        return key\n\n")
+    src.push("    def _internal(self):\n")
+    src.push("        pass\n\n")
+    src.push("def run():\n")
+    src.push("    return Cache()\n")
+
+    let syms = extract_symbols("cache.py", src)
+    assert syms.len() == 4
+    assert syms[0].name == "Cache" && syms[0].kind == .Class && syms[0].start_line == 1 && syms[0].end_line == 6
+    assert syms[1].name == "get" && syms[1].kind == .Fn && syms[1].is_public && syms[1].start_line == 2 && syms[1].end_line == 3
+    assert syms[2].name == "_internal" && syms[2].kind == .Fn && !syms[2].is_public
+    assert syms[3].name == "run" && syms[3].kind == .Fn && syms[3].start_line == 8 && syms[3].end_line == 9
+}
+
+test "extract_symbols parses TypeScript, Rust, and Go" {
+    let ts = "export interface Config {\n  port: number\n}\nexport async function start(c: Config) {\n  return c.port\n}\n"
+    let ts_syms = extract_symbols("server.ts", ts)
+    assert ts_syms.len() == 2
+    assert ts_syms[0].name == "Config" && ts_syms[0].kind == .Interface && ts_syms[0].is_public
+    assert ts_syms[1].name == "start" && ts_syms[1].kind == .Fn && ts_syms[1].start_line == 4 && ts_syms[1].end_line == 6
+
+    let go = "type Server struct {\n\tport int\n}\nfunc (s *Server) Listen() {\n\t_ = s.port\n}\n"
+    let go_syms = extract_symbols("srv.go", go)
+    assert go_syms.len() == 2
+    assert go_syms[0].name == "Server" && go_syms[0].kind == .Struct && go_syms[0].is_public
+    assert go_syms[1].name == "Listen" && go_syms[1].kind == .Fn && go_syms[1].is_public
+
+    let rs = "pub struct Node {\n    id: usize,\n}\npub async fn fetch(n: &Node) -> usize {\n    n.id\n}\n"
+    let rs_syms = extract_symbols("node.rs", rs)
+    assert rs_syms.len() == 2
+    assert rs_syms[0].name == "Node" && rs_syms[0].kind == .Struct
+    assert rs_syms[1].name == "fetch" && rs_syms[1].kind == .Fn
+}
+
+test "find_word_matches_in_text respects whole-word boundaries and flags definitions" {
+    let src = "pub fn parse(s: str) -> u64 {\n"
+    src.push("    let parse_extra = parse(s)\n")
+    src.push("    parse_extra\n")
+    src.push("}\n")
+
+    let hits = find_word_matches_in_text("p.blood", src, "parse", 20)
+    assert hits.len() == 2
+    assert hits[0].line == 1 && hits[0].is_def
+    assert hits[1].line == 2 && !hits[1].is_def
+}
+
+test "map_symbols, show_symbol, and find_references work over MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/src")?
+        std.sys.write_text(
+            "repo/src/math.blood",
+            "namespace math\n\npub fn add_one(x: u64) -> u64 {\n    x + 1\n}\n",
+        )?
+        std.sys.write_text(
+            "repo/src/main.blood",
+            "namespace app\n\npub fn compute(v: u64) -> u64 {\n    add_one(v)\n}\n",
+        )?
+        std.sys.write_text("repo/notes.txt", "ignored unknown ext")?
+
+        let mapped = map_symbols("repo")
+        assert mapped.files_scanned == 2
+        assert mapped.total_symbols == 2
+
+        let filtered = map_symbols("repo", MapOptions { query: .Some("add"), kind: .Some("fn") })
+        assert filtered.total_symbols == 1
+        assert filtered.files[0].symbols[0].name == "add_one"
+
+        let shown = show_symbol("repo", "add_one", 3)
+        assert shown.len() == 1
+        assert shown[0].symbol.name == "add_one"
+        assert shown[0].code.contains("3 | pub fn add_one")
+        assert shown[0].code.contains("4 |     x + 1")
+
+        let refs = find_references("repo", "add_one", 20)
+        assert refs.total_hits == 2
+        assert refs.hits[0].is_def
+        assert !refs.hits[1].is_def
+        assert refs.hits[1].file.ends_with("main.blood")
+    }
+}

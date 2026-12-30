@@ -16,7 +16,7 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 - [x] Initialize Blood workspace and Git repo at `~/dev/bloodywork`
 - [x] Scaffold `app/` (`bloodywork`) and 5 capability packages under `pkg/*` with explicit `caps`
 - [x] Verify baseline `blood check`, `blood lint`, and `blood test --engine vm`
-- [ ] Install host native toolchain prerequisites (`sudo apt install clang lld`) and verify `blood build` / `blood run`
+- [x] Install host native toolchain prerequisites (`sudo apt install clang lld`) and verify `blood build` / `blood run`
 - [x] Add `cli.Command` subcommand routing in `app/` (`compress`, `mcp`, `status` — ready to extend for phases 2–5)
 - [x] Add `mcp` + `mcp.stdio` server loop in `app/` (`bloodywork mcp`) with `tools/list` and `tools/call` dispatch
 - [x] Create initial Git commit and verify clean repo state
@@ -37,17 +37,18 @@ Fast, least-privilege native CLI and MCP server suite written in Blood to make A
 
 ---
 
-## Phase 2 — `bloodywork.codemap` (`caps: [.Fs, .Random]`)
+## Phase 2 — `bloodywork.codemap` (`caps: [.Env, .Fs, .Random]`)
 
 *Multi-language `map` / `show` / `refs`: return exact symbol signatures and slices instead of whole files.*
 
-- [ ] Add `tree_sitter`, `walk`, and `fuzzy` dependencies (`source: .Blood`)
-- [ ] Design language/extractor service interface (Tree-sitter `.bstb` grammars + clean fallback extractor where needed)
-- [ ] Implement `map_symbols(root, glob/filter)` returning file paths, symbol kinds, signatures, and exact line ranges
-- [ ] Implement `show_symbol(path, symbol_or_range)` returning the exact symbol body with line numbers
-- [ ] Implement `find_references(root, query)` with `fuzzy` ranking and bounded token budget
-- [ ] Add deterministic tests with `std.sys.MemFs`
-- [ ] Wire `bloodywork codemap` CLI and MCP tools (`codemap_map`, `codemap_show`, `codemap_refs`)
+- [x] Add `walk` and `fuzzy` dependencies (`source: .Blood`)
+- [x] Implement zero-setup multi-language symbol extractor (Blood, Rust, Python, TypeScript/JS, Go, C/C++, Lua, Shell, Markdown) with accurate block line bounds
+- [x] Implement `map_symbols(root, opts)` returning file paths, symbol kinds, signatures, and exact line ranges
+- [x] Implement `show_symbol(root, query, max_results)` returning exact numbered symbol bodies
+- [x] Implement `find_references(root, symbol, max_hits)` with whole-word matching and definition flagging
+- [x] Add deterministic tests with `std.sys.MemFs`
+- [x] Wire `bloodywork map|show|refs` CLI and MCP tools (`codemap_map`, `codemap_show`, `codemap_refs`)
+- [ ] Optional: add `.bstb` Tree-sitter grammar loader (`tree_sitter`) for full CST mode when `.bstb` tables are present
 
 ---
 

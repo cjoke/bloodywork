@@ -22,12 +22,61 @@ pub enum Command {
         @cli.Command(long: "tail", help: "Trailing clean lines to keep", default: "10")
         tail_lines: u64
     }
+    @cli.Command(help: "Map multi-language symbols, signatures, and line ranges")
+    Map {
+        @cli.Command(positional: true, help: "File or directory to map (default '.')")
+        path: Option<str>
+        @cli.Command(short: "q", long: "query", help: "Fuzzy filter against symbol names")
+        query: Option<str>
+        @cli.Command(short: "k", long: "kind", help: "Filter by kind (fn, struct, enum, class, ...)")
+        kind: Option<str>
+        @cli.Command(long: "max-files", help: "Maximum files to scan", default: "100")
+        max_files: u64
+        @cli.Command(long: "max-symbols", help: "Maximum symbols to return", default: "200")
+        max_symbols: u64
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
+    @cli.Command(help: "Show exact numbered source body for matching symbol(s)")
+    Show {
+        @cli.Command(positional: true, help: "Exact or fuzzy symbol name")
+        query: str
+        @cli.Command(positional: true, help: "File or directory to search (default '.')")
+        path: Option<str>
+        @cli.Command(short: "n", long: "limit", help: "Maximum symbols to display", default: "5")
+        limit: u64
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
+    @cli.Command(help: "Find whole-word definitions and references to a symbol")
+    Refs {
+        @cli.Command(positional: true, help: "Exact symbol identifier")
+        symbol: str
+        @cli.Command(positional: true, help: "File or directory to search (default '.')")
+        path: Option<str>
+        @cli.Command(short: "n", long: "limit", help: "Maximum reference hits", default: "100")
+        limit: u64
+        @cli.Command(help: "Emit compact JSON instead of text")
+        json: bool
+    }
     @cli.Command(help: "Run the newline-delimited JSON-RPC MCP server over stdio")
     Mcp
     @cli.Command(help: "Show workspace modules and least-privilege capability status")
     Status {
         @cli.Command(help: "Emit compact JSON instead of text")
         json: bool
+    }
+}
+
+priv fn write_stdout(cmd_name: str, text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodywork $cmd_name: $kind ($path)")
+            1
+        }
     }
 }
 
@@ -59,16 +108,70 @@ pub fn run_compress(
     } else {
         bloodywork.compress.format_text(verdict)
     }
-
-    try {
-        std.sys.Stdio.write_out(out)?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("bloodywork compress: $kind ($path)")
-            return 1
-        }
+    if write_stdout("compress", out) != 0 {
+        return 1
     }
     if verdict.ok { 0 } else { 1 }
+}
+
+pub fn run_map(
+    path: Option<str>,
+    opts: bloodywork.codemap.MapOptions,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = path ?? "."
+    let res = bloodywork.codemap.map_symbols(root, opts)
+    let out = if as_json {
+        let j = std.json.encode<bloodywork.codemap.MapResult>(res)
+        "$j\n"
+    } else {
+        bloodywork.codemap.format_map_text(res)
+    }
+    write_stdout("map", out)
+}
+
+pub fn run_show(
+    query: str,
+    path: Option<str>,
+    limit: u64,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = path ?? "."
+    let items = bloodywork.codemap.show_symbol(root, query, limit)
+    let found = !items.is_empty()
+    let out = if as_json {
+        let payload = CodemapShowPayload {
+            root: root.clone(),
+            query: query.clone(),
+            count: items.len(),
+            results: items,
+        }
+        let j = std.json.encode<CodemapShowPayload>(payload)
+        "$j\n"
+    } else {
+        bloodywork.codemap.format_show_text(items)
+    }
+    if write_stdout("show", out) != 0 {
+        return 1
+    }
+    if found { 0 } else { 1 }
+}
+
+pub fn run_refs(
+    symbol: str,
+    path: Option<str>,
+    limit: u64,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = path ?? "."
+    let res = bloodywork.codemap.find_references(root, symbol, limit)
+    let out = if as_json {
+        let j = std.json.encode<bloodywork.codemap.RefsResult>(res)
+        "$j\n"
+    } else {
+        bloodywork.codemap.format_refs_text(res)
+    }
+    write_stdout("refs", out)
 }
 
 pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
@@ -89,15 +192,7 @@ pub fn run_status(as_json: bool) -> u8 needs { std.sys.Stdio } {
         }
         b.into_str_lossy()
     }
-    try {
-        std.sys.Stdio.write_out(out)?
-        0
-    } catch {
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("bloodywork status: $kind ($path)")
-            1
-        }
-    }
+    write_stdout("status", out)
 }
 
 pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -110,6 +205,17 @@ pub fn dispatch(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             run_compress(file, json, opts)
         }
+        .Map { path, query, kind, max_files, max_symbols, json } => {
+            let opts = bloodywork.codemap.MapOptions {
+                query: query.clone(),
+                kind: kind.clone(),
+                max_files,
+                max_symbols,
+            }
+            run_map(path, opts, json)
+        }
+        .Show { query, path, limit, json } => run_show(query, path, limit, json)
+        .Refs { symbol, path, limit, json } => run_refs(symbol, path, limit, json)
         .Mcp => serve_mcp()
         .Status { json } => run_status(json)
     }

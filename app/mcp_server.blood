@@ -11,6 +11,40 @@ priv struct CompressArgs {
     tail_lines: Option<u64> = .None
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CodemapMapArgs {
+    root: Option<str> = .None
+    query: Option<str> = .None
+    kind: Option<str> = .None
+    max_files: Option<u64> = .None
+    max_symbols: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CodemapShowArgs {
+    query: str
+    root: Option<str> = .None
+    max_results: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CodemapRefsArgs {
+    symbol: str
+    root: Option<str> = .None
+    max_hits: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemapShowPayload {
+    pub root: str
+    pub query: str
+    pub count: u64
+    pub results: Vec<bloodywork.codemap.ShowResult>
+}
+
 @derive(Eq, Show, std.Json)
 pub struct ModuleInfo {
     pub name: str
@@ -33,8 +67,8 @@ pub fn build_status_report() -> StatusReport {
             ModuleInfo { name: "bloodywork.compress", status: "ready", caps: [] },
             ModuleInfo {
                 name: "bloodywork.codemap",
-                status: "scaffold",
-                caps: ["Fs", "Random"],
+                status: "ready",
+                caps: ["Env", "Fs", "Random"],
             },
             ModuleInfo {
                 name: "bloodywork.impact",
@@ -75,13 +109,42 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         move compress_schema,
     ).with_annotations(read_only_annotations("Compress Build/Test Output"))
 
+    let map_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"root":{"type":"string","description":"File or directory path to map (default '.')"},"query":{"type":"string","description":"Optional fuzzy filter against symbol names and signatures"},"kind":{"type":"string","description":"Optional kind filter (fn, struct, enum, trait, impl, service, layer, class, interface, type, const, test, section)"},"max_files":{"type":"integer","minimum":1,"description":"Maximum files to scan (default 100)"},"max_symbols":{"type":"integer","minimum":1,"description":"Maximum symbols to return (default 200)"}}}"#,
+    )?
+    let map_tool = mcp.Tool.new(
+        "codemap_map",
+        "Map multi-language source symbols, signatures, and exact line ranges across a file or directory (.gitignore-aware).",
+        move map_schema,
+    ).with_annotations(read_only_annotations("Map Codebase Symbols"))
+
+    let show_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Exact or fuzzy symbol name to inspect"},"root":{"type":"string","description":"File or directory path to search (default '.')"},"max_results":{"type":"integer","minimum":1,"description":"Maximum matching symbol slices to return (default 5)"}},"required":["query"]}"#,
+    )?
+    let show_tool = mcp.Tool.new(
+        "codemap_show",
+        "Extract the exact numbered source body of one or more symbols without reading whole files.",
+        move show_schema,
+    ).with_annotations(read_only_annotations("Show Symbol Source"))
+
+    let refs_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"symbol":{"type":"string","description":"Exact identifier to find references for"},"root":{"type":"string","description":"File or directory path to search (default '.')"},"max_hits":{"type":"integer","minimum":1,"description":"Maximum reference hits to return (default 100)"}},"required":["symbol"]}"#,
+    )?
+    let refs_tool = mcp.Tool.new(
+        "codemap_refs",
+        "Find whole-word definitions and usage references of a symbol across .gitignore-visible source files.",
+        move refs_schema,
+    ).with_annotations(read_only_annotations("Find Symbol References"))
+
     let status_tool = mcp.Tool.new(
         "bloodywork_status",
         "Report available bloodywork modules, readiness status, and least-privilege capabilities.",
         mcp.Schema.empty_object(),
     ).with_annotations(read_only_annotations("Bloodywork Status"))
 
-    mcp.Catalog.new(tools: [move compress_tool, move status_tool])?
+    mcp.Catalog.new(
+        tools: [move compress_tool, move map_tool, move show_tool, move refs_tool, move status_tool],
+    )?
 }
 
 priv fn handle_compress_tool(call: mcp.Tool.Call) -> mcp.Tool.Result {
@@ -97,6 +160,66 @@ priv fn handle_compress_tool(call: mcp.Tool.Call) -> mcp.Tool.Result {
             let verdict = bloodywork.compress.compress(args.input, opts)
             try {
                 mcp.Tool.Result.structured<bloodywork.compress.Verdict>(verdict)?
+            } catch {
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_codemap_map_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match try call.decode<CodemapMapArgs>() {
+        .Ok(args) => {
+            let defaults = bloodywork.codemap.MapOptions {}
+            let root = args.root ?? "."
+            let opts = bloodywork.codemap.MapOptions {
+                query: args.query,
+                kind: args.kind,
+                max_files: args.max_files ?? defaults.max_files,
+                max_symbols: args.max_symbols ?? defaults.max_symbols,
+            }
+            let res = bloodywork.codemap.map_symbols(root, opts)
+            try {
+                mcp.Tool.Result.structured<bloodywork.codemap.MapResult>(res)?
+            } catch {
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_codemap_show_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match try call.decode<CodemapShowArgs>() {
+        .Ok(args) => {
+            let root = args.root ?? "."
+            let limit = args.max_results ?? 5
+            let items = bloodywork.codemap.show_symbol(root, args.query, limit)
+            let payload = CodemapShowPayload {
+                root,
+                query: args.query,
+                count: items.len(),
+                results: items,
+            }
+            try {
+                mcp.Tool.Result.structured<CodemapShowPayload>(payload)?
+            } catch {
+                mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv fn handle_codemap_refs_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match try call.decode<CodemapRefsArgs>() {
+        .Ok(args) => {
+            let root = args.root ?? "."
+            let limit = args.max_hits ?? 100
+            let res = bloodywork.codemap.find_references(root, args.symbol, limit)
+            try {
+                mcp.Tool.Result.structured<bloodywork.codemap.RefsResult>(res)?
             } catch {
                 mcp.Error { message, .. } => mcp.Tool.Result.error("encode failed: $message")
             }
@@ -124,13 +247,16 @@ pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
 }
 
 /// Handle one sans-I/O `mcp.Event` produced by `session`.
-pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) {
+pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) needs { std.sys.Fs } {
     match move event {
         .CallTool(call) => {
             let id = call.id
             let name = call.name.clone()
             let result = match name {
                 "compress_output" => handle_compress_tool(call)
+                "codemap_map" => handle_codemap_map_tool(call)
+                "codemap_show" => handle_codemap_show_tool(call)
+                "codemap_refs" => handle_codemap_refs_tool(call)
                 "bloodywork_status" => handle_status_tool()
                 _ => mcp.Tool.Result.error("unknown tool: $name")
             }
@@ -141,7 +267,7 @@ pub fn handle_mcp_event(mut session: mcp.Session, move event: mcp.Event) {
 }
 
 /// Serve bloodywork MCP tools over newline-delimited JSON-RPC on stdio.
-pub fn serve_mcp() -> u8 needs { std.sys.Stdio } {
+pub fn serve_mcp() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let session = new_mcp_session()?
         let runner = mcp.stdio.Runner.new()

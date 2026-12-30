@@ -1,9 +1,324 @@
+/// Multi-language codebase symbol mapper, slicer, and reference finder.
+///
+/// Uses `walk` for `.gitignore`-aware traversal and `fuzzy` for Smith-Waterman ranking.
 namespace bloodywork.codemap
 
-pub fn greet() -> str {
-    "hello from bloodywork.codemap\n"
+/// Options controlling `map_symbols`.
+@derive(Eq, Show, std.Json)
+pub struct MapOptions {
+    @std.Json(omit_empty: true)
+    pub query: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    pub max_files: u64 = 100
+    pub max_symbols: u64 = 200
 }
 
-test "greets" {
-    assert greet() == "hello from bloodywork.codemap\n"
+/// Extracted symbols for one file.
+@derive(Eq, Show, std.Json)
+pub struct FileMap {
+    pub file: str
+    pub lang: str
+    pub symbols: Vec<Symbol>
+}
+
+/// Result returned by `map_symbols`.
+@derive(Eq, Show, std.Json)
+pub struct MapResult {
+    pub root: str
+    pub files_scanned: u64
+    pub total_symbols: u64
+    pub truncated: bool
+    pub files: Vec<FileMap>
+}
+
+/// Exact source slice for a matched symbol.
+@derive(Eq, Show, std.Json)
+pub struct ShowResult {
+    pub file: str
+    pub symbol: Symbol
+    pub code: str
+}
+
+/// Result returned by `find_references`.
+@derive(Eq, Show, std.Json)
+pub struct RefsResult {
+    pub root: str
+    pub symbol: str
+    pub files_scanned: u64
+    pub total_hits: u64
+    pub truncated: bool
+    pub hits: Vec<RefHit>
+}
+
+/// Walk `.gitignore`-visible files under `root`, skipping unrecognized file types unless `root`
+/// itself is a single explicit file.
+priv fn collect_source_files(root: str, max_files: u64) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let opts = walk.Options.from_strs([root.clone()])
+    let w = walk.Walk.new(move opts)
+    let files: Vec<str> = []
+    let truncated = false
+    while w.next() is .Some(entry) {
+        if !(entry.kind is .File) {
+            continue
+        }
+        let path = entry.path.to_str_lossy()
+        if detect_lang(path) is .Unknown && path != root {
+            continue
+        }
+        if files.len() >= max_files {
+            truncated = true
+            break
+        }
+        files.push(move path)
+    }
+    files.sort()
+    (files, truncated)
+}
+
+priv fn read_text_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+/// Map symbols across a file or directory tree with optional fuzzy query and kind filters.
+pub fn map_symbols(root: str, opts: MapOptions = MapOptions {}) -> MapResult needs { std.sys.Fs } {
+    let (paths, files_truncated) = collect_source_files(root, opts.max_files)
+    let kind_filter: Option<str> = match opts.kind {
+        .Some(k) => .Some(std.text.ascii_lower_str(k.trim()))
+        .None => .None
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+
+    let files_out: Vec<FileMap> = []
+    let total_symbols: u64 = 0
+    let truncated = files_truncated
+    let scanned: u64 = 0
+
+    for path in paths {
+        let src = match read_text_lossy(path) {
+            .Some(s) => s
+            .None => continue
+        }
+        scanned += 1
+        let extracted = extract_symbols(path, src)
+        let kept: Vec<Symbol> = []
+        for sym in extracted {
+            if kind_filter is .Some(kf) {
+                if !kf.is_empty() && kind_name(sym.kind) != kf {
+                    continue
+                }
+            }
+            if opts.query is .Some(q) {
+                if !q.is_empty() {
+                    let hay = "${sym.name} ${sym.signature}"
+                    if matcher.score_only(q, hay) is .None {
+                        continue
+                    }
+                }
+            }
+            if total_symbols >= opts.max_symbols {
+                truncated = true
+                break
+            }
+            total_symbols += 1
+            kept.push(sym.clone())
+        }
+        if !kept.is_empty() {
+            files_out.push(FileMap {
+                file: path.clone(),
+                lang: lang_name(detect_lang(path)),
+                symbols: kept,
+            })
+        }
+        if truncated && total_symbols >= opts.max_symbols {
+            break
+        }
+    }
+
+    MapResult {
+        root: root.clone(),
+        files_scanned: scanned,
+        total_symbols,
+        truncated,
+        files: files_out,
+    }
+}
+
+priv struct Candidate {
+    file: str
+    symbol: Symbol
+    exact: bool
+    score: i64
+}
+
+/// Find matching symbol(s) under `root` and return their exact numbered source slices.
+pub fn show_symbol(
+    root: str,
+    query: str,
+    max_results: u64 = 5,
+    max_files: u64 = 200,
+) -> Vec<ShowResult> needs { std.sys.Fs } {
+    if query.is_empty() || max_results == 0 {
+        return []
+    }
+    let (paths, _) = collect_source_files(root, max_files)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let candidates: Vec<Candidate> = []
+
+    for path in paths {
+        let src = match read_text_lossy(path) {
+            .Some(s) => s
+            .None => continue
+        }
+        let syms = extract_symbols(path, src)
+        for sym in syms {
+            let exact = sym.name == query || sym.name.ends_with(".$query")
+            if exact {
+                candidates.push(Candidate {
+                    file: path.clone(),
+                    symbol: sym.clone(),
+                    exact: true,
+                    score: 1_000_000,
+                })
+            } else if matcher.score_only(query, sym.name) is .Some(sc) {
+                candidates.push(Candidate {
+                    file: path.clone(),
+                    symbol: sym.clone(),
+                    exact: false,
+                    score: sc,
+                })
+            }
+        }
+    }
+
+    // Sort: exact matches first, then descending fuzzy score, then shorter name, then path.
+    candidates.sort_by { a, b =>
+        if a.exact != b.exact {
+            if a.exact { .Less } else { .Greater }
+        } else if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else if a.symbol.name.len() != b.symbol.name.len() {
+            if a.symbol.name.len() < b.symbol.name.len() { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<ShowResult> = []
+    let limit = if candidates.len() < max_results { candidates.len() } else { max_results }
+    for i in 0..limit {
+        let c = candidates[i]
+        let src = read_text_lossy(c.file) ?? ""
+        let code = slice_lines(src, c.symbol.start_line, c.symbol.end_line)
+        out.push(ShowResult {
+            file: c.file.clone(),
+            symbol: c.symbol.clone(),
+            code,
+        })
+    }
+    out
+}
+
+/// Find whole-word references to `symbol` across `.gitignore`-visible files under `root`.
+pub fn find_references(
+    root: str,
+    symbol: str,
+    max_hits: u64 = 100,
+    max_files: u64 = 300,
+) -> RefsResult needs { std.sys.Fs } {
+    let (paths, files_truncated) = collect_source_files(root, max_files)
+    let defs: Vec<RefHit> = []
+    let uses: Vec<RefHit> = []
+    let scanned: u64 = 0
+    let truncated = files_truncated
+
+    for path in paths {
+        let src = match read_text_lossy(path) {
+            .Some(s) => s
+            .None => continue
+        }
+        scanned += 1
+        let remaining = if defs.len() + uses.len() >= max_hits {
+            truncated = true
+            break
+        } else {
+            max_hits - (defs.len() + uses.len())
+        }
+        let file_hits = find_word_matches_in_text(path, src, symbol, remaining + 1)
+        for hit in file_hits {
+            if defs.len() + uses.len() >= max_hits {
+                truncated = true
+                break
+            }
+            if hit.is_def {
+                defs.push(hit.clone())
+            } else {
+                uses.push(hit.clone())
+            }
+        }
+    }
+
+    let all: Vec<RefHit> = []
+    for d in defs { all.push(d.clone()) }
+    for u in uses { all.push(u.clone()) }
+
+    RefsResult {
+        root: root.clone(),
+        symbol: symbol.clone(),
+        files_scanned: scanned,
+        total_hits: all.len(),
+        truncated,
+        hits: all,
+    }
+}
+
+/// Render a `MapResult` as compact text.
+pub fn format_map_text(r: MapResult) -> str {
+    let b = std.bytes.Bytes.new()
+    let trunc_note = if r.truncated { " (truncated)" } else { "" }
+    b.push_str(
+        "map ${r.root}: ${r.total_symbols} symbol(s) across ${r.files.len()}/${r.files_scanned} file(s)$trunc_note\n",
+    )
+    for fm in r.files {
+        b.push_str("\n${fm.file} (${fm.lang})\n")
+        for s in fm.symbols {
+            let k = kind_name(s.kind)
+            b.push_str("  L${s.start_line}-${s.end_line} [$k] ${s.signature}\n")
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Render `ShowResult` items as numbered source slices.
+pub fn format_show_text(items: [ShowResult]) -> str {
+    if items.is_empty() {
+        return "no matching symbols\n"
+    }
+    let b = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let item = items[i]
+        if i > 0 { b.push_str("\n") }
+        let k = kind_name(item.symbol.kind)
+        b.push_str("=== ${item.file}:${item.symbol.start_line}-${item.symbol.end_line} [$k ${item.symbol.name}] ===\n")
+        b.push_str(item.code)
+    }
+    b.into_str_lossy()
+}
+
+/// Render a `RefsResult` as compact text.
+pub fn format_refs_text(r: RefsResult) -> str {
+    let b = std.bytes.Bytes.new()
+    let trunc_note = if r.truncated { " (truncated)" } else { "" }
+    b.push_str(
+        "refs '${r.symbol}' in ${r.root}: ${r.total_hits} hit(s) across ${r.files_scanned} file(s)$trunc_note\n",
+    )
+    for h in r.hits {
+        let tag = if h.is_def { "def" } else { "use" }
+        b.push_str("  ${h.file}:${h.line}:${h.col} [$tag] ${h.snippet}\n")
+    }
+    b.into_str_lossy()
 }

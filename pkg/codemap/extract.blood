@@ -1,0 +1,754 @@
+/// Pure multi-language structural symbol extractor, line slicer, and whole-word reference scanner.
+namespace bloodywork.codemap
+
+/// Recognized source language for symbol extraction.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Lang {
+    Blood
+    Rust
+    Python
+    TypeScript
+    JavaScript
+    Go
+    C
+    Lua
+    Shell
+    Markdown
+    Unknown
+}
+
+/// Kind of extracted symbol.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SymbolKind {
+    Fn
+    Struct
+    Enum
+    Trait
+    Impl
+    Service
+    Layer
+    Class
+    Interface
+    Type
+    Const
+    Test
+    Section
+}
+
+/// One extracted symbol with 1-based inclusive line bounds.
+@derive(Eq, Show, std.Json)
+pub struct Symbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub signature: str
+    pub start_line: u64
+    pub end_line: u64
+    pub is_public: bool
+}
+
+/// One whole-word reference match inside a source file.
+@derive(Eq, Show, std.Json)
+pub struct RefHit {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub is_def: bool
+    pub snippet: str
+}
+
+/// Short lowercase language name for display and JSON output.
+pub fn lang_name(lang: Lang) -> str {
+    match lang {
+        .Blood => "blood"
+        .Rust => "rust"
+        .Python => "python"
+        .TypeScript => "typescript"
+        .JavaScript => "javascript"
+        .Go => "go"
+        .C => "c"
+        .Lua => "lua"
+        .Shell => "shell"
+        .Markdown => "markdown"
+        .Unknown => "unknown"
+    }
+}
+
+/// Short lowercase kind name for filtering and display.
+pub fn kind_name(kind: SymbolKind) -> str {
+    match kind {
+        .Fn => "fn"
+        .Struct => "struct"
+        .Enum => "enum"
+        .Trait => "trait"
+        .Impl => "impl"
+        .Service => "service"
+        .Layer => "layer"
+        .Class => "class"
+        .Interface => "interface"
+        .Type => "type"
+        .Const => "const"
+        .Test => "test"
+        .Section => "section"
+    }
+}
+
+/// Detect source language from file extension.
+pub fn detect_lang(path: str) -> Lang {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".blood") {
+        .Blood
+    } else if lower.ends_with(".rs") {
+        .Rust
+    } else if lower.ends_with(".py") {
+        .Python
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        .TypeScript
+    } else if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        .JavaScript
+    } else if lower.ends_with(".go") {
+        .Go
+    } else if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".hpp") {
+        .C
+    } else if lower.ends_with(".lua") {
+        .Lua
+    } else if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".zsh") {
+        .Shell
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        .Markdown
+    } else {
+        .Unknown
+    }
+}
+
+/// Whether `b` is an ASCII identifier character (`[A-Za-z0-9_]`).
+pub fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_path_ident_byte(b: u8) -> bool {
+    is_ident_byte(b) || b == '.'
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() {
+        let ch = line.byte(n)
+        if ch == ' ' {
+            n += 1
+        } else if ch == '\t' {
+            n += 4
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn take_ident(s: str) -> str {
+    let trimmed = s.trim()
+    let end: u64 = 0
+    while end < trimmed.len() && is_path_ident_byte(trimmed.byte(end)) {
+        end += 1
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn take_simple_ident(s: str) -> str {
+    let trimmed = s.trim()
+    let end: u64 = 0
+    while end < trimmed.len() && is_ident_byte(trimmed.byte(end)) {
+        end += 1
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn take_quoted_name(s: str) -> str {
+    let trimmed = s.trim()
+    if !trimmed.starts_with("\"") {
+        return take_ident(trimmed)
+    }
+    let rest = trimmed[1..trimmed.len()]
+    let q = try { rest.find("\"")? } catch { std.NotFound => return "" }
+    rest[0..q].clone()
+}
+
+priv fn strip_prefix_word(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].trim())
+    } else {
+        .None
+    }
+}
+
+/// Net `{` minus `}` count on one line, ignoring strings and `//` comments.
+priv fn brace_delta(line: str) -> (i64, bool) {
+    let delta: i64 = 0
+    let saw_open = false
+    let in_str: u8 = 0
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if in_str != 0 {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == in_str {
+                in_str = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            in_str = c
+            i += 1
+            continue
+        }
+        if c == '{' {
+            delta += 1
+            saw_open = true
+        } else if c == '}' {
+            delta -= 1
+        }
+        i += 1
+    }
+    (delta, saw_open)
+}
+
+/// Find the 1-based closing line of a brace-delimited block starting at 0-based `start_idx`.
+priv fn find_brace_end(lines: [str], start_idx: u64) -> u64 {
+    let depth: i64 = 0
+    let opened = false
+    let i = start_idx
+    while i < lines.len() {
+        let (d, saw_open) = brace_delta(lines[i])
+        if saw_open {
+            opened = true
+        }
+        depth += d
+        if opened && depth <= 0 {
+            return i + 1
+        }
+        // Single-line declarations without braces (e.g., `type Foo = Bar`, `const X = 1`).
+        if !opened && i > start_idx + 25 {
+            return start_idx + 1
+        }
+        if !opened && lines[i].trim().ends_with(";") {
+            return i + 1
+        }
+        if !opened && i == start_idx && lines[i].contains(" = ") && !lines[i].contains("(") {
+            return i + 1
+        }
+        i += 1
+    }
+    if opened { lines.len() } else { start_idx + 1 }
+}
+
+/// Find the 1-based end line of an indentation-scoped block (Python) starting at 0-based `start_idx`.
+priv fn find_indent_end(lines: [str], start_idx: u64) -> u64 {
+    let base_indent = leading_spaces(lines[start_idx])
+    let last_body = start_idx
+    let i = start_idx + 1
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i += 1
+            continue
+        }
+        if leading_spaces(lines[i]) <= base_indent {
+            break
+        }
+        last_body = i
+        i += 1
+    }
+    last_body + 1
+}
+
+/// Find the 1-based end line of a Lua `function ... end` block.
+priv fn find_lua_end(lines: [str], start_idx: u64) -> u64 {
+    let depth: i64 = 0
+    let i = start_idx
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if !t.starts_with("--") {
+            if t.starts_with("function ") || t.starts_with("local function ") || t.contains(" function(") || t.contains(" function ") {
+                depth += 1
+            }
+            if t.ends_with(" then") || t.ends_with(" do") {
+                depth += 1
+            }
+            if t == "end" || t.starts_with("end ") || t.starts_with("end,") || t.starts_with("end)") || t.ends_with(" end") {
+                depth -= 1
+                if depth <= 0 {
+                    return i + 1
+                }
+            }
+        }
+        i += 1
+    }
+    start_idx + 1
+}
+
+priv struct ParsedHeader {
+    name: str
+    kind: SymbolKind
+    is_public: bool
+}
+
+priv fn parse_blood_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("//") || trimmed.starts_with("@") {
+        return .None
+    }
+    let is_public = false
+    let rest = trimmed.clone()
+    if strip_prefix_word(rest, "pub ") is .Some(r) {
+        is_public = true
+        rest = r
+    } else if strip_prefix_word(rest, "priv ") is .Some(r) {
+        rest = r
+    }
+    if strip_prefix_word(rest, "linear ") is .Some(r) {
+        rest = r
+    }
+
+    if strip_prefix_word(rest, "fn ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public }) }
+    } else if strip_prefix_word(rest, "struct ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Struct, is_public }) }
+    } else if strip_prefix_word(rest, "enum ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Enum, is_public }) }
+    } else if strip_prefix_word(rest, "trait ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Trait, is_public }) }
+    } else if strip_prefix_word(rest, "service ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Service, is_public }) }
+    } else if strip_prefix_word(rest, "layer ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Layer, is_public }) }
+    } else if strip_prefix_word(rest, "impl ") is .Some(r) {
+        let name = r.replace("{", "").trim()
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Impl, is_public }) }
+    } else if strip_prefix_word(rest, "type ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Type, is_public }) }
+    } else if strip_prefix_word(rest, "const ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Const, is_public }) }
+    } else if strip_prefix_word(rest, "test ") is .Some(r) {
+        let name = take_quoted_name(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Test, is_public: false }) }
+    }
+    .None
+}
+
+priv fn parse_rust_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("//") || trimmed.starts_with("#[") {
+        return .None
+    }
+    let is_public = false
+    let rest = trimmed.clone()
+    if strip_prefix_word(rest, "pub(crate) ") is .Some(r) {
+        rest = r
+    } else if strip_prefix_word(rest, "pub(super) ") is .Some(r) {
+        rest = r
+    } else if strip_prefix_word(rest, "pub ") is .Some(r) {
+        is_public = true
+        rest = r
+    }
+    if strip_prefix_word(rest, "async ") is .Some(r) { rest = r }
+    if strip_prefix_word(rest, "unsafe ") is .Some(r) { rest = r }
+    if strip_prefix_word(rest, "const fn ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public }) }
+    }
+
+    if strip_prefix_word(rest, "fn ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public }) }
+    } else if strip_prefix_word(rest, "struct ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Struct, is_public }) }
+    } else if strip_prefix_word(rest, "enum ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Enum, is_public }) }
+    } else if strip_prefix_word(rest, "trait ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Trait, is_public }) }
+    } else if rest.starts_with("impl ") || rest.starts_with("impl<") {
+        let name = rest.replace("{", "").trim()
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Impl, is_public }) }
+    } else if strip_prefix_word(rest, "type ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Type, is_public }) }
+    } else if strip_prefix_word(rest, "const ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Const, is_public }) }
+    }
+    .None
+}
+
+priv fn parse_python_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("#") {
+        return .None
+    }
+    let rest = trimmed.clone()
+    if strip_prefix_word(rest, "async ") is .Some(r) {
+        rest = r
+    }
+    if strip_prefix_word(rest, "def ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() {
+            return .Some(ParsedHeader { name: name.clone(), kind: .Fn, is_public: !name.starts_with("_") })
+        }
+    } else if strip_prefix_word(rest, "class ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() {
+            return .Some(ParsedHeader { name: name.clone(), kind: .Class, is_public: !name.starts_with("_") })
+        }
+    }
+    .None
+}
+
+priv fn parse_ts_js_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("//") || trimmed.starts_with("*") {
+        return .None
+    }
+    let is_public = false
+    let rest = trimmed.clone()
+    if strip_prefix_word(rest, "export ") is .Some(r) {
+        is_public = true
+        rest = r
+    }
+    if strip_prefix_word(rest, "default ") is .Some(r) { rest = r }
+    if strip_prefix_word(rest, "declare ") is .Some(r) { rest = r }
+    if strip_prefix_word(rest, "abstract ") is .Some(r) { rest = r }
+    if strip_prefix_word(rest, "async ") is .Some(r) { rest = r }
+
+    if strip_prefix_word(rest, "function ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public }) }
+    } else if strip_prefix_word(rest, "class ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Class, is_public }) }
+    } else if strip_prefix_word(rest, "interface ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Interface, is_public }) }
+    } else if strip_prefix_word(rest, "type ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Type, is_public }) }
+    } else if strip_prefix_word(rest, "enum ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Enum, is_public }) }
+    } else if strip_prefix_word(rest, "const ") is .Some(r) {
+        if r.contains("=>") {
+            let name = take_simple_ident(r)
+            if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public }) }
+        } else if is_public {
+            let name = take_simple_ident(r)
+            if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Const, is_public }) }
+        }
+    }
+    .None
+}
+
+priv fn parse_go_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("//") {
+        return .None
+    }
+    if strip_prefix_word(trimmed, "func ") is .Some(r) {
+        let rest = r
+        // Method receiver: `func (s *Server) Handle(...)`
+        if rest.starts_with("(") {
+            let close = try { rest.find(")")? } catch { std.NotFound => return .None }
+            rest = rest[close + 1..rest.len()].trim()
+        }
+        let name = take_simple_ident(rest)
+        if !name.is_empty() {
+            let first = name.byte(0)
+            let is_pub = first >= 'A' && first <= 'Z'
+            return .Some(ParsedHeader { name, kind: .Fn, is_public: is_pub })
+        }
+    } else if strip_prefix_word(trimmed, "type ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() {
+            let first = name.byte(0)
+            let is_pub = first >= 'A' && first <= 'Z'
+            let kind: SymbolKind = if r.contains(" struct") {
+                .Struct
+            } else if r.contains(" interface") {
+                .Interface
+            } else {
+                .Type
+            }
+            return .Some(ParsedHeader { name, kind, is_public: is_pub })
+        }
+    }
+    .None
+}
+
+priv fn parse_lua_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("--") {
+        return .None
+    }
+    if strip_prefix_word(trimmed, "local function ") is .Some(r) {
+        let name = take_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public: false }) }
+    } else if strip_prefix_word(trimmed, "function ") is .Some(r) {
+        let clean = r.replace(":", ".")
+        let name = take_ident(clean)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public: true }) }
+    }
+    .None
+}
+
+priv fn parse_c_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("#") || trimmed.starts_with("*") {
+        return .None
+    }
+    if strip_prefix_word(trimmed, "struct ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() && trimmed.contains("{") {
+            return .Some(ParsedHeader { name, kind: .Struct, is_public: true })
+        }
+    } else if strip_prefix_word(trimmed, "enum ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() && trimmed.contains("{") {
+            return .Some(ParsedHeader { name, kind: .Enum, is_public: true })
+        }
+    } else if trimmed.contains("(") && !trimmed.starts_with("if") && !trimmed.starts_with("for") && !trimmed.starts_with("while") && !trimmed.starts_with("switch") && !trimmed.starts_with("return") {
+        if trimmed.ends_with("{") || trimmed.ends_with(")") {
+            let paren = try { trimmed.find("(")? } catch { std.NotFound => return .None }
+            let before = trimmed[0..paren].trim()
+            if before.contains(" ") {
+                let end = before.len()
+                let start = end
+                while start > 0 && is_ident_byte(before.byte(start - 1)) {
+                    start -= 1
+                }
+                let name = before[start..end].clone()
+                if !name.is_empty() {
+                    let is_pub = !trimmed.starts_with("static ")
+                    return .Some(ParsedHeader { name, kind: .Fn, is_public: is_pub })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_shell_header(trimmed: str) -> Option<ParsedHeader> {
+    if trimmed.starts_with("#") {
+        return .None
+    }
+    if strip_prefix_word(trimmed, "function ") is .Some(r) {
+        let name = take_simple_ident(r)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public: true }) }
+    } else if trimmed.contains("()") && trimmed.contains("{") {
+        let name = take_simple_ident(trimmed)
+        if !name.is_empty() { return .Some(ParsedHeader { name, kind: .Fn, is_public: true }) }
+    }
+    .None
+}
+
+priv fn markdown_heading_level(trimmed: str) -> u64 {
+    let level: u64 = 0
+    while level < trimmed.len() && level < 6 && trimmed.byte(level) == '#' {
+        level += 1
+    }
+    if level > 0 && level < trimmed.len() && trimmed.byte(level) == ' ' {
+        level
+    } else {
+        0
+    }
+}
+
+priv fn extract_markdown(lines: [str]) -> Vec<Symbol> {
+    let syms: Vec<Symbol> = []
+    let levels: Vec<u64> = []
+    let in_fence = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        let lvl = markdown_heading_level(t)
+        if lvl > 0 {
+            let title = t[lvl + 1..t.len()].trim()
+            syms.push(Symbol {
+                name: title,
+                kind: .Section,
+                signature: t.clone(),
+                start_line: i + 1,
+                end_line: lines.len(),
+                is_public: true,
+            })
+            levels.push(lvl)
+        }
+    }
+    for i in 0..syms.len() {
+        let my_lvl = levels[i]
+        let end_l = lines.len()
+        for j in i + 1..syms.len() {
+            if levels[j] <= my_lvl {
+                end_l = syms[j].start_line - 1
+                break
+            }
+        }
+        syms[i].end_line = end_l
+    }
+    syms
+}
+
+/// Extract structural symbols with exact 1-based line bounds from `source`.
+pub fn extract_symbols(path: str, source: str) -> Vec<Symbol> {
+    let lang = detect_lang(path)
+    if lang is .Unknown {
+        return []
+    }
+    let normalized = source.replace("\r\n", "\n")
+    let lines = normalized.split("\n")
+    if lang is .Markdown {
+        return extract_markdown(lines)
+    }
+
+    let out: Vec<Symbol> = []
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        // Only top-level symbols for brace languages (except Python methods inside classes).
+        let indent = leading_spaces(raw_line)
+        let allow_indented = lang is .Python || lang is .TypeScript || lang is .JavaScript || lang is .Rust
+        if indent > 0 && !allow_indented {
+            continue
+        }
+        if indent > 4 && !(lang is .Python) {
+            continue
+        }
+
+        let parsed: Option<ParsedHeader> = match lang {
+            .Blood => parse_blood_header(trimmed)
+            .Rust => parse_rust_header(trimmed)
+            .Python => parse_python_header(trimmed)
+            .TypeScript | .JavaScript => parse_ts_js_header(trimmed)
+            .Go => parse_go_header(trimmed)
+            .C => parse_c_header(trimmed)
+            .Lua => parse_lua_header(trimmed)
+            .Shell => parse_shell_header(trimmed)
+            _ => .None
+        }
+
+        if parsed is .Some(h) {
+            let end_line = match lang {
+                .Python => find_indent_end(lines, i)
+                .Lua => find_lua_end(lines, i)
+                _ => find_brace_end(lines, i)
+            }
+            let sig = if trimmed.ends_with("{") {
+                trimmed[0..trimmed.len() - 1].trim()
+            } else {
+                trimmed.clone()
+            }
+            out.push(Symbol {
+                name: h.name,
+                kind: h.kind,
+                signature: sig,
+                start_line: i + 1,
+                end_line,
+                is_public: h.is_public,
+            })
+        }
+    }
+    out
+}
+
+/// Slice 1-based inclusive `[start_line, end_line]` from `source`, formatted with line numbers.
+pub fn slice_lines(source: str, start_line: u64, end_line: u64) -> str {
+    let normalized = source.replace("\r\n", "\n")
+    let lines = normalized.split("\n")
+    if lines.is_empty() {
+        return ""
+    }
+    let lo = if start_line == 0 { 1 } else { start_line }
+    let hi = if end_line > lines.len() { lines.len() } else { end_line }
+    if lo > hi {
+        return ""
+    }
+    let b = std.bytes.Bytes.new()
+    for line_no in lo..=hi {
+        b.push_str("$line_no | ${lines[line_no - 1]}\n")
+    }
+    b.into_str_lossy()
+}
+
+/// Scan `source` for whole-word identifier occurrences of `symbol`.
+pub fn find_word_matches_in_text(
+    file: str,
+    source: str,
+    symbol: str,
+    max_matches: u64,
+) -> Vec<RefHit> {
+    if symbol.is_empty() || max_matches == 0 {
+        return []
+    }
+    let syms = extract_symbols(file, source)
+    let def_lines = Set.new<u64>()
+    for s in syms {
+        if s.name == symbol || s.name.ends_with(".$symbol") {
+            let _ = def_lines.insert(s.start_line)
+        }
+    }
+
+    let normalized = source.replace("\r\n", "\n")
+    let lines = normalized.split("\n")
+    let hits: Vec<RefHit> = []
+    let sym_len = symbol.len()
+
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        if line.len() < sym_len {
+            continue
+        }
+        let pos: u64 = 0
+        while pos + sym_len <= line.len() {
+            let found = try {
+                line.find_from(symbol, pos)?
+            } catch {
+                std.NotFound => break
+            }
+            let left_ok = found == 0 || !is_ident_byte(line.byte(found - 1))
+            let right_pos = found + sym_len
+            let right_ok = right_pos >= line.len() || !is_ident_byte(line.byte(right_pos))
+            if left_ok && right_ok {
+                let line_no = idx + 1
+                hits.push(RefHit {
+                    file: file.clone(),
+                    line: line_no,
+                    col: found + 1,
+                    is_def: def_lines.contains(line_no),
+                    snippet: line.trim(),
+                })
+                if hits.len() >= max_matches {
+                    return hits
+                }
+            }
+            pos = found + sym_len
+        }
+    }
+    hits
+}

@@ -5,7 +5,7 @@ Package {
     entry: "bloodywork.main"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "bloodywork.codemap", caps: [.Fs, .Random] }
+        Dep { name: "bloodywork.codemap", caps: [.Env, .Fs, .Random], allow_ffi: true }
         Dep { name: "bloodywork.compress", caps: [] }
         Dep { name: "bloodywork.impact", caps: [.Env, .Fs] }
         Dep { name: "bloodywork.memory", caps: [.Clock, .Fs, .Random] }
