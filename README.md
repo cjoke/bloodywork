@@ -1,8 +1,8 @@
 # bloodywork
 
-Fast, least-privilege native CLI and MCP server suite written in [Blood](https://blood-lang.org) (`v0.0.28`) to make AI coding agents faster, sharper, and more token-efficient.
+Fast, least-privilege native CLI and MCP server suite written in [Blood](https://blood-lang.org) (`v0.0.30`) to make AI coding agents faster, sharper, and more token-efficient.
 
-One **7.4 MB** standalone binary — zero Python, zero Node, zero `libgit2`, zero `libsqlite`, zero shell-outs for Git or SQLite.
+One **6.8 MB** standalone binary — zero Python, zero Node, zero `libgit2`, zero `libsqlite`, zero shell-outs for Git or SQLite.
 
 ## Capabilities & Least-Privilege Architecture
 
@@ -23,6 +23,20 @@ Each capability lives in its own Blood workspace package with minimal explicit `
 blood check && blood lint && blood test
 blood build --release bloodywork.main -o ~/.local/bin/bloodywork
 ```
+
+## Upgrading Blood & `bloodywork`
+
+Global Blood updates and `bloodywork` migrations are split into two scripts (plus the [`blood-upgrade`](.agents/skills/blood-upgrade/SKILL.md) agent skill):
+
+```sh
+# 1. Update global Blood, ~/dev/blood, and the Blood agent skill (never touches bloodywork)
+./scripts/update-blood.sh
+
+# 2. Migrate bloodywork on branch `upgrade/blood-<VER>`, verify, and atomically reinstall
+./scripts/upgrade-bloodywork.sh
+```
+
+See [docs/upgrading.md](docs/upgrading.md) for all flags (`--check`, `--preview`, `--no-branch --skip-rewrite`, `--restart-mcp`) and manual migration recovery steps.
 
 ## CLI Usage
 

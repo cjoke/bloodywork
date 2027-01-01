@@ -25,4 +25,5 @@ Workspace {
             caps: [.Clock, .Fs, .Random, .Stdio]
         }
     ]
+    toolchain: "0.0.30"
 }
