@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-lint-test:
+    name: Check, lint, test & build
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read pinned Blood toolchain from workspace.blood
+        id: toolchain
+        run: |
+          ver="$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' workspace.blood | head -n 1)"
+          if [ -z "$ver" ]; then
+            echo "Could not find toolchain version in workspace.blood" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Pinned Blood toolchain: $ver"
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Cache Blood toolchain
+        id: blood-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: ${{ runner.os }}-blood-toolchain-${{ steps.toolchain.outputs.version }}
+
+      - name: Install Blood toolchain
+        if: steps.blood-toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${{ steps.toolchain.outputs.version }}"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Cache Blood build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: ${{ runner.os }}-blood-cache-${{ steps.toolchain.outputs.version }}-${{ hashFiles('workspace.blood', 'package.lock', '**/*.blood') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-cache-${{ steps.toolchain.outputs.version }}-
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Release build & smoke test
+        run: |
+          blood build --release bloodywork.main -o /tmp/bloodywork
+          /tmp/bloodywork status --json
