@@ -1,131 +1,183 @@
 # Upgrading Blood & `bloodywork`
 
-Blood is pre-alpha with no backward compatibility before 1.0, so global Blood toolchain updates and `bloodywork` project migrations are intentionally split into **two independent scripts** plus an **Antigravity agent skill**:
+Blood is pre-alpha with no backward compatibility before 1.0. To let you stay on the newest Blood globally without breaking `bloodywork`, upgrades are split into **two scripts** plus an **Antigravity skill**:
 
-- **Part 1 — Global Blood (`scripts/update-blood.sh`):** updates `~/.blood/toolchains/`, fast-forwards `~/dev/blood`, and syncs the global Blood agent skill. **Never touches `bloodywork`.**
-- **Part 2 — `bloodywork` project (`scripts/upgrade-bloodywork.sh`):** migrates `bloodywork` on a dedicated Git branch, verifies `check`/`lint`/`test`, and atomically replaces `~/.local/bin/bloodywork` only after every gate passes. **Never runs `blood update` or modifies `~/dev/blood`.**
-- **Agent skill (`.agents/skills/blood-upgrade/SKILL.md`):** guides coding agents to run the scripts in order and resolve any leftover manual compiler, capability, or API changes.
+| Tool | Scope | What it touches |
+|---|---|---|
+| [`scripts/update-blood.sh`](../scripts/update-blood.sh) | **Global Blood** | `~/.blood/toolchains/`, `~/dev/blood`, `~/.gemini/config/skills/blood`. **Never touches `bloodywork`.** |
+| [`scripts/upgrade-bloodywork.sh`](../scripts/upgrade-bloodywork.sh) | **`bloodywork` repo** | Creates branch `upgrade/blood-<VER>`, updates `package.lock` & `workspace.blood`, runs `rewrite`/`check`/`lint`/`test`, atomically replaces `~/.local/bin/bloodywork` only if everything passes. **Never touches `main` or `~/dev/blood`.** |
+| [`.agents/skills/blood-upgrade/SKILL.md`](../.agents/skills/blood-upgrade/SKILL.md) | **Agent workflow** | Lets an Antigravity agent run both scripts and fix any leftover breaking changes automatically. |
 
-Because `workspace.blood` pins `toolchain: "X.Y.Z"`, upgrading your global default Blood compiler will never silently break `bloodywork` — Blood automatically dispatches to the pinned toolchain until you choose to migrate.
+### How branch & toolchain isolation works
+
+- **`workspace.blood` pins `toolchain: "X.Y.Z"`.** When you run `blood` inside `bloodywork`, Blood automatically dispatches to that pinned version under `~/.blood/toolchains/v<X.Y.Z>/`, even after you install a newer global default.
+- **Day-to-day work belongs on `main`** (or feature branches cut from `main`).
+- **`upgrade/blood-<VER>` is temporary.** `upgrade-bloodywork.sh` creates it so an upgrade never dirties `main`. Once verified, merge it into `main` and delete the temporary branch (or delete it to abort cleanly).
+- **`~/.local/bin/bloodywork` is only replaced after `check`, `lint`, and `test` all pass**, using an atomic `mv -f` so running `bloodywork mcp` processes don't hit `ETXTBSY`.
 
 ---
 
-## Quick Start
+## Step-by-Step: Standard Upgrade
+
+Run from the `bloodywork` repository root (starting on a clean `main` branch):
+
+### Step 1 — Update global Blood (safe anytime)
 
 ```sh
-# 1. Check for a newer Blood release (read-only)
+./scripts/update-blood.sh --check   # optional read-only check
+./scripts/update-blood.sh           # installs new toolchain, pulls ~/dev/blood, syncs Blood skill
+```
+
+**State after Step 1:** Global `blood` is on `<NEW>`, `~/dev/blood` is pulled, `~/.gemini/config/skills/blood` matches `<NEW>`. `bloodywork` is still untouched on `main` and still compiles with its pinned older toolchain.
+
+### Step 2 — Migrate `bloodywork` on a temporary branch
+
+```sh
+./scripts/upgrade-bloodywork.sh     # defaults to ~/.blood/default (or pass --to X.Y.Z)
+```
+
+What this does automatically:
+1. Creates and switches to branch `upgrade/blood-<NEW>`.
+2. Runs `BLOOD_TOOLCHAIN=<NEW> blood pkg update` and commits `package.lock`.
+3. Runs cumulative `blood rewrite --to <NEW> --from <OLD> --apply`.
+4. Pins `toolchain: "<NEW>"` in `workspace.blood`.
+5. Runs `blood load .`, `blood check`, `blood lint --fix`, `blood lint`, and `blood test`.
+6. Builds `bloodywork.main --release`, smoke-tests `status`, and atomically installs `~/.local/bin/bloodywork`.
+
+**State after Step 2 (on success):**
+- **Active Git branch:** `upgrade/blood-<NEW>` (with `workspace.blood` and any rewritten files modified — review before committing).
+- **`main`:** still untouched at the previous version.
+- **Disk binary (`~/.local/bin/bloodywork`):** updated to the new release build (new CLI calls use it immediately).
+- **Running `bloodywork mcp` / `watch`:** still running the previous binary in memory until restarted.
+
+### Step 3 — Review, commit, merge to `main`, and clean up
+
+```sh
+git status -sb
+git diff                             # review remaining edits (e.g. workspace.blood)
+git add -A && git commit -m "chore: finish Blood <NEW> upgrade"
+
+git switch main
+git merge --ff-only upgrade/blood-<NEW>
+git branch -d upgrade/blood-<NEW>
+# git push                           # when ready to publish
+```
+
+**State after Step 3:** Back on `main`, fully upgraded and pinned to `<NEW>`, temporary branch deleted. Resume normal work on `main`.
+
+### Step 4 — Reload live MCP / watcher processes
+
+- **`bloodywork mcp`:** restart your Antigravity/editor session (or run `upgrade-bloodywork.sh --restart-mcp` outside an active agent turn so the MCP host respawns the new binary).
+- **`bloodywork watch`:** stop and restart your watcher command.
+
+---
+
+## Common Scenarios
+
+### Scenario A: Check for updates without changing anything
+
+```sh
 ./scripts/update-blood.sh --check
+./scripts/upgrade-bloodywork.sh --preview
+```
 
-# 2. Update global Blood, ~/dev/blood, and ~/.gemini/config/skills/blood
+Read-only. Shows whether a newer Blood release exists, whether `~/dev/blood` is behind upstream, and previews `blood pkg update --dry-run`.
+
+### Scenario B: Update global Blood, but defer upgrading `bloodywork`
+
+```sh
 ./scripts/update-blood.sh
-
-# 3. Migrate bloodywork on branch `upgrade/blood-<VER>` and reinstall ~/.local/bin/bloodywork
-./scripts/upgrade-bloodywork.sh
 ```
 
-Review the branch diff (`git diff main..HEAD`), then merge `upgrade/blood-<VER>` into `main` when satisfied.
+Stop there. Because `workspace.blood` pins `toolchain:`, `bloodywork` keeps using its older installed toolchain under `~/.blood/toolchains/` until you run `upgrade-bloodywork.sh`.
 
----
+### Scenario C: Upgrade stops during `blood pkg update` (new `caps` or `allow_ffi` needed)
 
-## Part 1: `scripts/update-blood.sh`
-
-Updates your machine's global Blood environment without altering `bloodywork`:
-
-1. Runs `blood update` (installs the newest release into `~/.blood/toolchains/v<VER>/` and updates `~/.blood/default`, keeping older pinned versions installed).
-2. Fast-forwards `~/dev/blood` with `git pull --ff-only` if the working tree is clean (skips with a warning if dirty or diverged).
-3. Symlinks `~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill` so coding agents always read the `SKILL.md`, `references/`, `std.sig`, and `pkg.sig` matching your default compiler.
-4. Prints the paths to `UPGRADE.md`, `api-diff.txt`, and the exact `upgrade-bloodywork.sh` command to run next.
-
-### Options
-
-| Flag | Default | Description |
-|---|---|---|
-| `--check` | off | Read-only check for newer Blood releases, `~/dev/blood` commits behind upstream, and skill symlink state |
-| `--no-pull` | off | Skip pulling `~/dev/blood` |
-| `--no-skill` | off | Skip syncing `~/.gemini/config/skills/blood` |
-| `--force-skill` | off | Replace an existing non-symlink directory at `--skill-dir` |
-| `--blood-repo DIR` | `~/dev/blood` | Path to local Blood repository clone (env: `BLOOD_REPO`) |
-| `--skill-dir PATH` | `~/.gemini/config/skills/blood` | Path for the global Blood skill symlink (env: `BLOOD_SKILL_LINK`) |
-
----
-
-## Part 2: `scripts/upgrade-bloodywork.sh`
-
-Migrates `bloodywork` to an already-installed Blood toolchain safely:
-
-1. Auto-detects the target version (`--to`, defaulting to `~/.blood/default`) and starting version (`--from`, read from `workspace.blood` `toolchain:` or `package.lock`).
-2. Creates and switches to Git branch `upgrade/blood-<TO>` (leaving `main` untouched).
-3. Runs `BLOOD_TOOLCHAIN=<TO> blood pkg update` and commits `package.lock` (required so `blood rewrite --apply` sees a clean Git tree).
-4. Runs cumulative `BLOOD_TOOLCHAIN=<TO> blood rewrite --to <TO> --from <FROM> --apply`.
-5. Pins `toolchain: "<TO>"` in `workspace.blood`.
-6. Rebuilds the local Blood store (`blood load .`) and runs the full finish gate: `blood check`, `blood lint --fix`, `blood lint`, and `blood test`.
-7. Only after all checks pass: builds `bloodywork.main --release` to a temp file next to `~/.local/bin/bloodywork`, smoke-tests `status`, and atomically swaps it in with `mv -f` (avoiding `ETXTBSY` while `bloodywork mcp` is running).
-8. Reports any live `bloodywork mcp` or `bloodywork watch` processes still running the previous binary in memory.
-
-### Options
-
-| Flag | Default | Description |
-|---|---|---|
-| `--to VER` | `~/.blood/default` | Target Blood version (leading `v` optional, e.g. `0.0.30`) |
-| `--from VER` | auto-detected | Starting Blood version (from `workspace.blood` or `package.lock`) |
-| `--preview`, `--dry-run` | off | Preview `blood pkg update --dry-run` (and `blood rewrite` if `package.lock` already matches) without editing files |
-| `--no-branch` | off | Stay on the current Git branch (used when resuming after manual fixes) |
-| `--allow-dirty` | off | Allow running with uncommitted changes |
-| `--skip-rewrite` | off | Skip `pkg update` and `rewrite`; jump straight to `blood load`, checks, tests, and atomic install |
-| `--no-lint-fix` | off | Skip `blood lint --fix` |
-| `--no-install` | off | Run verification only; do not rebuild or replace `~/.local/bin/bloodywork` |
-| `--restart-mcp` | off | Send `SIGTERM` to running `bloodywork mcp` processes after install so MCP clients respawn the new binary |
-| `--bin PATH` | `~/.local/bin/bloodywork` | Binary install destination (env: `BLOODYWORK_BIN`) |
-
----
-
-## Handling Manual Migration Steps
-
-When a Blood release introduces breaking changes that cannot be rewritten automatically, `upgrade-bloodywork.sh` exits early on `upgrade/blood-<TO>` without modifying `main` or `~/.local/bin/bloodywork`:
-
-### 1. New capability or FFI approval required during `blood pkg update`
-
-If a first-party dependency adds a capability or requires `allow_ffi: true` (for example, `git` in `pkg/impact/package.blood` in Blood `0.0.29+`), `blood pkg update` prints the exact manifest line needed and exits without modifying `package.lock`.
+Blood refuses to silently expand dependency permissions. If a first-party package adds a capability or requires `allow_ffi: true`, `blood pkg update` prints the exact manifest snippet and exits without modifying `package.lock`.
 
 ```sh
-# 1. Update the reported package.blood or workspace.blood manifest
-# 2. Commit the manifest change on upgrade/blood-<TO>
-git add pkg/... workspace.blood
-git commit -m "chore: update dependency capabilities for Blood <TO>"
+# 1. Edit the reported pkg/*/package.blood or workspace.blood
+# 2. Commit the manifest change on upgrade/blood-<NEW>
+git add pkg/ workspace.blood
+git commit -m "chore: update dependency capabilities for Blood <NEW>"
 
-# 3. Resume the upgrade from the existing branch
-./scripts/upgrade-bloodywork.sh --to <TO> --no-branch
+# 3. Resume on the existing branch (do NOT create a new branch)
+./scripts/upgrade-bloodywork.sh --to <NEW> --no-branch
 ```
 
-### 2. Compile, lint, or test failures after `blood rewrite`
+### Scenario D: Upgrade stops during `blood rewrite`, `check`, `lint`, or `test`
 
-1. Inspect `~/.blood/toolchains/v<TO>/share/migrations/UPGRADE.md` and `api-diff.txt`.
-2. Fix the remaining errors in `bloodywork` (keeping each member's `caps` minimal per `AGENTS.md`).
-3. Resume verification and atomic install without re-running `rewrite`:
+`upgrade-bloodywork.sh` exits early on `upgrade/blood-<NEW>` **without touching `main` or `~/.local/bin/bloodywork`**.
 
 ```sh
-./scripts/upgrade-bloodywork.sh --to <TO> --no-branch --skip-rewrite
+# 1. Read the migration notes shipped with the new toolchain:
+#    ~/.blood/toolchains/v<NEW>/share/migrations/UPGRADE.md
+#    ~/.blood/toolchains/v<NEW>/share/migrations/api-diff.txt
+# 2. Fix the remaining compiler/API/test errors on upgrade/blood-<NEW>
+#    (keep member `caps` minimal per AGENTS.md)
+# 3. Resume verification & atomic install without re-running rewrite:
+./scripts/upgrade-bloodywork.sh --to <NEW> --no-branch --skip-rewrite
 ```
 
-### 3. Reloading running `bloodywork mcp` / `bloodywork watch` processes
+### Scenario E: Test an upgrade without replacing `~/.local/bin/bloodywork`
 
-Because the install uses an atomic `mv -f`, running processes keep executing their previous binary in memory until restarted:
+```sh
+./scripts/upgrade-bloodywork.sh --to <NEW> --no-install
+```
 
-- **MCP server (`bloodywork mcp`):** restart your editor/CLI session, or pass `--restart-mcp` when running `upgrade-bloodywork.sh` outside an active agent turn so your MCP host respawns the new binary.
-- **Background watcher (`bloodywork watch`):** stop and restart your watcher command.
+Runs the full branch migration, `check`, `lint`, and `test`, but leaves your installed `~/.local/bin/bloodywork` untouched.
 
----
+### Scenario F: Abort / roll back an unwanted or broken upgrade
 
-## Using the `blood-upgrade` Agent Skill
+Because `main` is never touched during migration:
 
-The repository includes an Antigravity skill at [`.agents/skills/blood-upgrade/SKILL.md`](../.agents/skills/blood-upgrade/SKILL.md).
+```sh
+git switch main
+git branch -D upgrade/blood-<NEW>
+```
 
-Link it globally once so any Antigravity session can invoke it:
+If `upgrade-bloodywork.sh` had already installed a new binary before you decided to roll back, rebuild the previous binary from `main`:
+
+```sh
+blood load . && blood build --release bloodywork.main -o ~/.local/bin/bloodywork.tmp && mv -f ~/.local/bin/bloodywork.tmp ~/.local/bin/bloodywork
+```
+
+### Scenario G: Let an Antigravity agent handle the upgrade
+
+Link the bundled skill globally once (already linked on this machine):
 
 ```sh
 ln -sfn "$PWD/.agents/skills/blood-upgrade" ~/.gemini/config/skills/blood-upgrade
 ```
 
-Then ask your agent:
-- *"Check if a newer Blood release is available"* (runs `update-blood.sh --check`)
-- *"Update Blood and migrate bloodywork to the latest version"* (runs Part 1, then Part 2, fixes any remaining breaking changes against `UPGRADE.md`/`api-diff.txt`, verifies all tests, and rebuilds `~/.local/bin/bloodywork`)
+Then ask the agent: *"Update Blood and migrate bloodywork to the latest version."* It will run Part 1, run Part 2, read `UPGRADE.md` + `api-diff.txt` to fix any remaining breaking changes, verify all checks/tests, and reinstall `~/.local/bin/bloodywork`.
+
+---
+
+## Script Reference
+
+### `scripts/update-blood.sh`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--check` | off | Read-only check for newer Blood releases, `~/dev/blood` upstream commits, and skill symlink |
+| `--no-pull` | off | Skip `git pull --ff-only` in `~/dev/blood` |
+| `--no-skill` | off | Skip syncing `~/.gemini/config/skills/blood` |
+| `--force-skill` | off | Replace an existing non-symlink directory at `--skill-dir` |
+| `--blood-repo DIR` | `~/dev/blood` | Path to Blood git checkout (env: `BLOOD_REPO`) |
+| `--skill-dir PATH` | `~/.gemini/config/skills/blood` | Path for global Blood skill symlink (env: `BLOOD_SKILL_LINK`) |
+
+### `scripts/upgrade-bloodywork.sh`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--to VER` | `~/.blood/default` | Target Blood version (`v` prefix optional, e.g. `0.0.30`) |
+| `--from VER` | auto-detected | Starting version (read from `workspace.blood` or `package.lock`) |
+| `--preview`, `--dry-run` | off | Preview `pkg update --dry-run` (and `rewrite` if lock matches) without editing files |
+| `--no-branch` | off | Stay on current branch (for resuming after manual fixes) |
+| `--allow-dirty` | off | Allow running with uncommitted changes |
+| `--skip-rewrite` | off | Skip `pkg update` & `rewrite`; run `load`, `check`, `lint`, `test`, and atomic install |
+| `--no-lint-fix` | off | Skip `blood lint --fix` |
+| `--no-install` | off | Skip building and installing `~/.local/bin/bloodywork` |
+| `--restart-mcp` | off | `SIGTERM` running `bloodywork mcp` processes after install so MCP hosts respawn them |
+| `--bin PATH` | `~/.local/bin/bloodywork` | Binary install path (env: `BLOODYWORK_BIN`) |
