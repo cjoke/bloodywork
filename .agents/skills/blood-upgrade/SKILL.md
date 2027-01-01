@@ -47,14 +47,20 @@ Optional preview, then run the full upgrade:
 
 The script leaves `main` and `~/.local/bin/bloodywork` untouched on failure and stays on `upgrade/blood-<VER>`.
 
-1. Read the compiler/rewrite diagnostics and check `~/.blood/toolchains/v<VER>/share/migrations/UPGRADE.md` + `api-diff.txt`.
-2. Read the refreshed `~/.gemini/config/skills/blood/SKILL.md` for any syntax or `std` idiom changes.
-3. Apply the minimal fixes in `~/dev/bloodywork`, preserving its least-privilege rules in `AGENTS.md`:
-   - Keep each member's `caps` minimal (`bloodywork.compress` stays `caps: []`).
-   - Keep concrete host `provide { ... }` layers only in `app/` and `test` blocks.
-   - Update `workspace.blood` `grants` if a first-party dep added or narrowed capabilities.
-4. Resume verification and atomic install without re-running `rewrite`:
-   ```sh
-   ~/dev/bloodywork/scripts/upgrade-bloodywork.sh --to <VER> --no-branch --skip-rewrite
-   ```
-5. Review `git diff` (or `git_impact`), commit the migration fixes on `upgrade/blood-<VER>`, and ask before merging to `main` or passing `--restart-mcp` (killing a live `bloodywork mcp` process during an active agent turn drops the current session's MCP connection).
+1. **If it stopped on `blood pkg update` (authority approval, exit 3):**
+   - Update the reported `pkg/*/package.blood` or `workspace.blood` (`caps`, `allow_ffi`, or `grants`), commit the manifest change on `upgrade/blood-<VER>`, and resume **with rewrite still enabled**:
+     ```sh
+     ~/dev/bloodywork/scripts/upgrade-bloodywork.sh --to <VER> --no-branch
+     ```
+2. **If it stopped on `blood rewrite`, `check`, `lint`, or `test`:**
+   - Read `~/.blood/toolchains/v<VER>/share/migrations/UPGRADE.md` + `api-diff.txt` and the refreshed `~/.gemini/config/skills/blood/SKILL.md`.
+   - Apply the minimal fixes in `~/dev/bloodywork`, preserving `AGENTS.md` least-privilege rules (`caps` minimal; concrete host `provide { ... }` only in `app/` and `test` blocks).
+   - Resume verification and atomic install without re-running `rewrite`:
+     ```sh
+     ~/dev/bloodywork/scripts/upgrade-bloodywork.sh --to <VER> --no-branch --skip-rewrite
+     ```
+3. **Finish locally — never `git push` automatically:**
+   - Review `git diff` (or `git_impact`) and commit fixes on `upgrade/blood-<VER>`.
+   - Ask before merging into `main` or passing `--restart-mcp` (killing a live `bloodywork mcp` process during an active agent turn drops the current session's MCP connection).
+   - Always wait to `git push` until everything is confirmed running smoothly and the user explicitly asks to push.
+   - Full scenarios and rollback steps: [docs/upgrading.md](../../../docs/upgrading.md).
