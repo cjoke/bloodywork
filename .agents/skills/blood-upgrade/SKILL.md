@@ -48,7 +48,7 @@ Optional preview, then run the full upgrade:
 The script leaves `main` and `~/.local/bin/bloodywork` untouched on failure and stays on `upgrade/blood-<VER>`.
 
 1. **If it stopped on `blood pkg update` (authority approval, exit 3):**
-   - Update the reported `pkg/*/package.blood` or `workspace.blood` (`caps`, `allow_ffi`, or `grants`), commit the manifest change on `upgrade/blood-<VER>`, and resume **with rewrite still enabled**:
+   - Update the reported `app/package.blood`, `pkg/*/package.blood`, or `workspace.blood` (`caps`, `allow_ffi`, or `grants`), commit the manifest change on `upgrade/blood-<VER>`, and resume **with rewrite still enabled**:
      ```sh
      ~/dev/bloodywork/scripts/upgrade-bloodywork.sh --to <VER> --no-branch
      ```

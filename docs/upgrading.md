@@ -28,6 +28,8 @@ Run from the `bloodywork` repository root (starting on a clean `main` branch):
 ./scripts/update-blood.sh           # installs new toolchain, pulls ~/dev/blood, syncs Blood skill
 ```
 
+*(If you don't maintain a local `~/dev/blood` checkout or Antigravity skill symlink, pass `--no-pull --no-skill`.)*
+
 **State after Step 1:** Global `blood` is on `<NEW>`, `~/dev/blood` is pulled, `~/.gemini/config/skills/blood` matches `<NEW>`. `bloodywork` is still untouched on `main` and still compiles with its pinned older toolchain.
 
 ### Step 2 — Migrate `bloodywork` on a temporary branch
@@ -96,9 +98,9 @@ Stop there. Because `workspace.blood` pins `toolchain:`, `bloodywork` keeps usin
 Blood refuses to silently expand dependency permissions. If a first-party package adds a capability or requires `allow_ffi: true`, `blood pkg update` prints the exact manifest snippet and exits without modifying `package.lock`.
 
 ```sh
-# 1. Edit the reported pkg/*/package.blood or workspace.blood
+# 1. Edit the reported app/package.blood, pkg/*/package.blood, or workspace.blood
 # 2. Commit the manifest change on upgrade/blood-<NEW>
-git add pkg/ workspace.blood
+git add app/ pkg/ workspace.blood
 git commit -m "chore: update dependency capabilities for Blood <NEW>"
 
 # 3. Resume on the existing branch (do NOT create a new branch)
@@ -144,7 +146,7 @@ blood load . && blood build --release bloodywork.main -o ~/.local/bin/bloodywork
 
 ### Scenario G: Let an Antigravity agent handle the upgrade
 
-Link the bundled skill globally once (already linked on this machine):
+Link the bundled skill globally once (from the `bloodywork` repository root):
 
 ```sh
 ln -sfn "$PWD/.agents/skills/blood-upgrade" ~/.gemini/config/skills/blood-upgrade
