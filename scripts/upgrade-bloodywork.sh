@@ -194,7 +194,12 @@ fi
 # 2. Update package.lock & run cumulative blood rewrite
 if [ "$SKIP_REWRITE" -eq 0 ]; then
     log "Updating package.lock with Blood $TO_VER..."
-    BLOOD_TOOLCHAIN="$TO_VER" blood pkg update
+    if ! BLOOD_TOOLCHAIN="$TO_VER" blood pkg update; then
+        warn "blood pkg update failed (for example, a dependency now needs updated caps/allow_ffi/grants)."
+        warn "Update the manifest(s) noted above, commit them on this branch, then resume with:"
+        printf '  %s/scripts/upgrade-bloodywork.sh --to %s --no-branch\n' "$REPO_ROOT" "$TO_VER" >&2
+        exit 1
+    fi
 
     if [ -n "$(git status --porcelain -- package.lock)" ]; then
         log "Committing updated package.lock (required for clean blood rewrite --apply)..."
